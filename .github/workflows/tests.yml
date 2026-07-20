@@ -1,0 +1,37 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 is the floor (the code uses `X | None` annotations).
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The same validation `gamesync release` runs before publishing a bundle:
+      # the Python tool must compile and every wrapper must parse.
+      - name: Compile-check gamesync
+        run: python -m py_compile bin/gamesync
+
+      - name: Syntax-check the shell bundle
+        run: |
+          for f in bin/modsync bin/modsync-ui bin/sync-mods-desktop \
+                   bin/gamesync-gamemode bin/gs-push bin/gs-pull; do
+            bash -n "$f"
+          done
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v

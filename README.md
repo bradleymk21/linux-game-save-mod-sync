@@ -13,9 +13,21 @@ destroy a save.
 (currently Palworld: Steam Workshop integration does not work, so mods are
 assembled locally from a Workshop mirror, Nexus archives, and UE4SS).
 
-> This is a personal, purpose-built setup — machine names, Proton prefix IDs and
-> paths are specific to the two machines it runs on. Published in case the
-> approach is useful; expect to adapt it rather than run it as-is.
+> **Scope, stated plainly.** This targets exactly two machines — a Steam Deck
+> and a Bazzite desktop — paired through one MEGA account. That is deliberate,
+> not a gap waiting to be filled:
+>
+> - Machine identity is resolved from the home directory name and accepts only
+>   `deck` or `bazzite`; anything else exits immediately.
+> - The freshness model stores one shared ancestor per game *per pair*, so a
+>   third machine has nowhere to record its history.
+> - MEGA exposes no modification times or hashes and permits duplicate
+>   filenames, so byte-forced transfers and dedupe passes are wired in
+>   throughout. On a backend with real hashes they would be waste, not safety.
+>
+> Published because the approach may be useful — particularly the content-based
+> conflict model, which is not MEGA-specific. Read it as a worked example to
+> adapt, not a tool to install.
 
 ## What's here
 
@@ -386,6 +398,17 @@ configs are parsed as data rather than sourced as shell.
   a tampered config cannot execute shell.
 - Downloaded bundles and mod archives are SHA-256 verified before install, and
   tar members are rejected if they escape their extraction root.
+
+**What the update mechanism does and does not protect against.** Every run
+compares its version against the remote and, if the remote is higher,
+downloads and executes the new bundle. The SHA-256 check is against
+`release.json`, which lives in the same remote folder as the files it
+describes. So it protects against a truncated or corrupted download — not
+against anyone who can write to that folder, since they would control both the
+files and the hashes. The remote is the trust root. That is a reasonable trade
+for a private pair of machines sharing one account; it would not be for a
+shared or public remote. Anyone adapting this should know which of those they
+are building.
 
 ## License
 
