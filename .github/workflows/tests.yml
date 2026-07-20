@@ -1,8 +1,10 @@
 name: tests
 
 on:
+  # Every branch, not just main — a release branch is exactly where a broken
+  # bundle would do the most damage, and it is the last point before the code
+  # is published to machines that auto-install it.
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
