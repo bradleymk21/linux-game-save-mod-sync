@@ -7,7 +7,7 @@ the script, the shared game list, and what has changed. An agent session on
 either machine should read this README and CHANGELOG.md before making
 changes, and publish anything it changes back here (see "Publishing").
 
-## New session bootstrap (any agent: Claude, Codex, …)
+## New session bootstrap (any agent)
 
 You are on one of the two machines (`whoami`: `bazzite` or `deck`). Both
 have: the `mega:` rclone remote configured, `gamesync` in `~/.local/bin`
