@@ -61,7 +61,6 @@ Agent ground rules, in addition to "Hard rules" below:
         modsync-ui          Desktop/Game Mode chooser for mod synchronization
         sync-mods-desktop   one-click conflict-aware mod workflow
         modsync             Palworld acquisition/assembly tool
-        megamods           Mac-only cloud inbox classifier (not in bundle)
         README.md           this file
         CHANGELOG.md        append-only history + required per-machine actions
         archive/            superseded runbooks (historical)
@@ -139,10 +138,10 @@ machine skips the immutable object and manifest uploads. Folder-mod removal is h
 and quarantines the item, publishes the verified snapshot, and restores the
 local item automatically if publication fails.
 
-The user-facing cloud drop folder is `gamesync/Mods to install/`. The Mac
-`megamods` launch agent identifies supported packages and routes Palworld
-archives to `modsync/palworld/archives/` or normalized Slay the Spire 2
-packages to `mod-inbox/slay-the-spire-2/`. On the next **Sync Mods** run,
+The user-facing cloud drop folder is `gamesync/Mods to install/`. The gaming
+machines scan it on every sync, routing recognised Palworld archives to
+`modsync/palworld/archives/` and normalized Slay the Spire 2 packages to
+`mod-inbox/slay-the-spire-2/`. On the next **Sync Mods** run,
 `gamesync mods sync` installs queued StS2 packages into the configured local
 mod root with a safety backup, publishes the verified whole-folder snapshot,
 and only then moves the queue item to `added/`.

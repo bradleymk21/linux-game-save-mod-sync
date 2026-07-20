@@ -23,13 +23,12 @@ assembled locally from a Workshop mirror, Nexus archives, and UE4SS).
 |---|---|
 | `bin/gamesync` | The main tool (Python). Save push/pull, mod-folder sync, status, doctor, self-update, release publishing. |
 | `bin/modsync` | Palworld mod acquisition and assembly (bash). |
-| `bin/sync-mods-desktop` | One-click "Sync Mods" — runs modsync, then mod pull, then mod push. |
+| `bin/sync-mods-desktop` | One-click "Sync Mods" — runs modsync, then `gamesync mods sync`. |
 | `bin/modsync-ui` | Mod-sync chooser dialog for desktop and Steam Game Mode. |
 | `bin/gamesync-gamemode` | Runs a gamesync command and reports into a dialog (no terminal in Game Mode). |
 | `bin/gs-push`, `bin/gs-pull` | Targets for the Steam "Save Push" / "Save Pull" shortcuts. |
 | `docs/gamesync.md` | Full GameSync reference — remote layout, freshness model, daily use, hard rules. |
 | `docs/modsync.md` | modsync reference — handlers, config format, skip lists. |
-| `docs/mac.md` | Using a Mac as a third station (mod uploads and state inspection only). |
 | `tests/test_gamesync.py` | Regression tests for the conflict, rollback and config-safety paths. |
 
 ## How it works
@@ -174,10 +173,6 @@ machine, and running both over one folder means they fight.
 | **flatpak** | Required — it is how Ludusavi is called. |
 | **zenity** or **kdialog** | Only for the desktop / Game Mode dialogs. In Game Mode zenity often cannot open a window, so having kdialog too is worthwhile. |
 | **MEGA account** | Free tier is fine. Shared by both machines. |
-
-A Mac or Windows box can act as a third station for *uploading mods and
-inspecting state* — see [docs/mac.md](docs/mac.md) — but save sync runs only on
-the Linux gaming machines, since it needs Ludusavi and the games themselves.
 
 ## Install
 

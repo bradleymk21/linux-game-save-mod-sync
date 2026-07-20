@@ -5,11 +5,14 @@ Proton — currently Palworld (broken Steam Workshop integration + UE4SS +
 Nexus zips). It shares its sources (archives, skip lists, loader DLL) across
 machines via this remote (`mega:gamesync/modsync/`).
 
-The user-facing upload entry point is `mega:gamesync/Mods to install/`.
-The Mac `megamods` agent identifies supported packages: Palworld archives
-are routed here to `palworld/archives/`, while Slay the Spire 2 packages go
-to GameSync's separate `mod-inbox/slay-the-spire-2/` install queue. Direct
-uploads to `palworld/archives/` remain supported for advanced use.
+The user-facing upload entry point is `mega:gamesync/Mods to install/`. Each
+gaming machine scans it on every sync and identifies supported packages:
+Palworld archives are routed here to `palworld/archives/`, while Slay the Spire
+2 packages go to GameSync's separate `mod-inbox/slay-the-spire-2/` install
+queue. Archives in formats the scanner does not handle (`.pck`/Godot packages,
+`.rar`/`.7z`, and zips whose layout is not recognised) are left in place rather
+than guessed at. Direct uploads to `palworld/archives/` remain supported for
+advanced use.
 
 **Division of labour — do not double-handle:** `gamesync mods` (see
 `mega:gamesync/tools/README.md`, v8) owns cross-machine syncing of installed
@@ -97,10 +100,10 @@ the tool needs a new handler — the only per-game "code" cost.
   scope plus process environment, app-id command line, install path, and
   executable-name fallbacks. Launch-wrapper mode no longer bypasses the
   guard. Palworld is configured for manual Sync Mods, not launch-time sync.
-- v16 (2026-07-17, Mac publishing session): suite-version alignment for the
+- v16 (2026-07-17): suite-version alignment for the
   GameSync fresh-home bootstrap hotfix; modsync behavior is unchanged from
   v15.
-- v15 (2026-07-17, Mac publishing session): joined the seven-file
+- v15 (2026-07-17): joined the seven-file
   hash-verified GameSync release bundle; atomic verified self-update; no
   runtime auto-publish; shared suite lock and Palworld running guard; strict
   non-executable game config parser; safe ZIP member validation; accurate
@@ -164,13 +167,12 @@ the tool needs a new handler — the only per-game "code" cost.
   Proven with user uploads straight into `palworld/archives/` from a PC via
   the MEGA web app (FullSphereSummon, SkipFastTravelConfirm) — the archives
   folder is the official drop-box for new mods from any machine.
-- v14 (2026-07-17, Deck): the gaming machines now process the cloud inbox
-  `gamesync/Mods to install/` themselves on every sync (Mac-independence).
-  Conservative split: plain-zip Palworld layouts — incl. bare PalSchema
-  folders, root LogicMods pak+modconfig, loose root paks, lowercase
-  scripts/ — are normalized and published to palworld/archives (original →
-  added/); .pck/Godot packages, rar/7z, and odd-but-modlike zips are LEFT
-  for the Mac's megamods (which owns StS2 normalization and repack of
-  non-zip formats); clearly-not-a-mod zips → not-recognised/. Coexistence:
-  the moveto of the original is the commit — whoever runs first wins.
+- v14 (2026-07-17, Deck): the gaming machines process the cloud inbox
+  `gamesync/Mods to install/` themselves on every sync. Conservative split:
+  plain-zip Palworld layouts — incl. bare PalSchema folders, root LogicMods
+  pak+modconfig, loose root paks, lowercase scripts/ — are normalized and
+  published to palworld/archives (original → added/); .pck/Godot packages,
+  rar/7z, and odd-but-modlike zips are LEFT in the inbox rather than guessed
+  at; clearly-not-a-mod zips → not-recognised/. When more than one machine
+  scans, the moveto of the original is the commit — whoever runs first wins.
   Env: MS_INBOX overrides the inbox path (testing).
