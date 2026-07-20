@@ -67,6 +67,87 @@ hashes in `release.json`, syntax-checked, atomically installed, and the command
 re-executes. Update one machine, run `gamesync release`, and the other aligns on
 its next run.
 
+## Which games does this work with?
+
+Slay the Spire 2 and Palworld are the games this setup happens to be *configured
+for* — not the games it is limited to. Nothing about save sync is game-specific,
+and mod sync is configuration-driven. The further a game is from those two, the
+more you set up by hand:
+
+| Layer | Scope | To add a game |
+|---|---|---|
+| **Save sync** | Any game Ludusavi recognises | one command |
+| **Mod-folder sync** (`gamesync mods`) | Any game whose mods are plain folders | one command, plus a hand-edit for the running-game guard |
+| **modsync** | Any UE4SS/Workshop game, or any authority-push mirror | a small config file, no code |
+
+### A game whose saves you want synced
+
+```sh
+gamesync games add "Hollow Knight"
+gamesync games                        # ✓ = Ludusavi found it on this machine
+```
+
+That is the whole process. The name must match Ludusavi's exactly, and the list
+is shared through the remote so you add it on one machine only. The two Slay the
+Spire 2 entries in `bin/gamesync` are seed values used when no list exists
+anywhere yet — remove them with `gamesync games remove` once you have your own.
+The prefix translation that makes a Deck save restore correctly on the desktop is
+a generic rule over `…/compatdata/<id>/pfx/`, not a per-game table.
+
+Two things to leave out: games whose saves Steam Cloud already handles (that is
+why Palworld's saves are excluded), and anything not in the list — there is no
+auto-discovery by design.
+
+### A game whose mod folder you want synced
+
+```sh
+gamesync mods add "Hollow Knight" ~/path/to/Mods
+```
+
+Fingerprinting, conflict detection, safety archives and `mods remove-item` are
+all game-agnostic and work immediately.
+
+> ⚠️ **Set a process match, or the "close the game first" guard does nothing.**
+> `mods add` stores an empty `process_match`, and an empty value makes the
+> running-game check pass unconditionally. Syncing mods under a running game can
+> lose work. Slay the Spire 2 gets its process name filled in automatically; for
+> anything else, edit `~/.local/share/gamesync/mods.json` and set the executable
+> Ludusavi/Proton runs:
+>
+> ```json
+> { "Hollow Knight": { "path": "/home/deck/…/Mods",
+>                      "process_match": "hollow_knight.exe" } }
+> ```
+
+Slay the Spire 2 also gets mod-root auto-detection and a cloud install queue
+(drop a package in the MEGA inbox, it installs on next sync). Both are specific
+to that game; other games use the manual `mods add` path above.
+
+### A game modsync should assemble
+
+Create `modsync/games/<game>.conf` on the remote — no code changes. Only these
+keys are accepted, and they are parsed as data, never sourced as shell:
+
+| Key | Meaning |
+|---|---|
+| `HANDLER` | `ue4ss_workshop` or `folder_mirror` |
+| `GAME_DIR` | Absolute path to the game install |
+| `APPID` | Steam app ID (`ue4ss_workshop`) |
+| `PROJ` | Unreal project name, e.g. `Pal` (`ue4ss_workshop`) |
+| `MIRROR_DIRS` | Space-separated dirs relative to `GAME_DIR` (`folder_mirror`) |
+| `AUTHORITY` | Machine whose copy wins, deletions included (`folder_mirror`) |
+
+`folder_mirror` is fully generic. `ue4ss_workshop` works for any Unreal game
+using UE4SS plus Steam Workshop — Workshop mirroring, skip lists and the loader
+install are all parameterised. The one Palworld-specific piece is the drop-box
+archive normaliser, which recognises Palworld zip layouts and writes to a
+hardcoded `palworld/archives/` path; a second UE4SS game would mirror Workshop
+items correctly but need work before Nexus zips flowed through the inbox.
+
+Put a game in `gamesync mods` **or** `modsync`, never both — one syncs installed
+folders between machines, the other rebuilds them from upstream sources on each
+machine, and running both over one folder means they fight.
+
 ## Requirements
 
 | | |
