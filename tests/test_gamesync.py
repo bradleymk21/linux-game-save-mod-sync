@@ -194,6 +194,11 @@ class GameSyncTests(unittest.TestCase):
             bindir = self._fake_bindir(home, ms_version=gs.VERSION)
             gs.HOME = home
             gs.INSTALLED_RELEASE = home / "installed-release.json"
+            # ensure_dirs is mocked out below, so give cmd_release a scratch
+            # directory of its own rather than depending on one existing under
+            # the real ~/.local/share.
+            gs.TMP = home / "tmp"
+            gs.TMP.mkdir()
             gs.record_installed_release(23)          # current with the remote
             published = {name: gs.sha256_file(bindir / name)
                          for name in gs.BUNDLE_FILES}
