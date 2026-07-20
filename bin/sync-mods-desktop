@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Sync Mods — one click syncs mods for everything, BOTH WAYS:
 #   1. modsync            — assembles Palworld mods (workshop + Nexus + cloud)
-#   2. gamesync mods pull — takes the other device's mod-folder changes
-#   3. gamesync mods push — publishes this device's mod-folder changes
+#   2. gamesync mods sync — conflict-aware pull then push in one process
 # Then an OPTIONAL removal prompt (Enter/Cancel skips — daily flow is
 # unchanged): pick a game, pick a mod, confirm — archive/workshop mods go
 # through `modsync remove` (blocked on all machines), gamesync folder mods
@@ -41,22 +40,16 @@ do_sync() {
         return 1
     fi
     echo
-    echo "===== Mod folders (gamesync mods pull) ====="
-    gamesync mods pull 2>&1
+    echo "===== Mod folders (gamesync mods sync: pull → push) ====="
+    gamesync mods sync 2>&1
     rc=$?
     if [ "$rc" -eq 2 ]; then
-        echo "-> ACTION REQUIRED; push was intentionally not started"
+        echo "-> ACTION REQUIRED; push was intentionally not performed"
         return 2
     elif [ "$rc" -ne 0 ]; then
-        echo "-> FAILED; push was intentionally not started"
-        return 1
-    fi
-    echo
-    echo "===== Mod folders (gamesync mods push) ====="
-    gamesync mods push 2>&1 || {
         echo "-> FAILED"
         return 1
-    }
+    fi
     return 0
 }
 

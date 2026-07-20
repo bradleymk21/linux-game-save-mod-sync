@@ -61,6 +61,13 @@ are handled by exactly one of `gamesync mods` (installed folders synced between
 machines) or `modsync` (assembled from upstream sources on each machine), never
 both.
 
+`gamesync mods sync` is the everyday command: a conflict-aware pull followed by
+a push, in one process and one parallel batch of remote reads — MEGA charges a
+several-second login per rclone invocation, so batching matters. If the pull
+reports a conflict, it exits **ACTION REQUIRED** and the push is deliberately
+never reached. `mods push`, `mods pull`, `mods status` and `mods list` remain
+available individually.
+
 **Updates.** Every run compares its own `VERSION` against the remote's. If the
 remote is newer, the complete bundle is downloaded, checked against the SHA-256
 hashes in `release.json`, syntax-checked, atomically installed, and the command
@@ -109,10 +116,17 @@ all game-agnostic and work immediately.
 
 > ⚠️ **Set a process match, or the "close the game first" guard does nothing.**
 > `mods add` stores an empty `process_match`, and an empty value makes the
-> running-game check pass unconditionally. Syncing mods under a running game can
-> lose work. Slay the Spire 2 gets its process name filled in automatically; for
-> anything else, edit `~/.local/share/gamesync/mods.json` and set the executable
-> Ludusavi/Proton runs:
+> running-game check pass unconditionally.
+>
+> This matters more than it sounds. Two Palworld crashes were traced to mod
+> files being replaced while the game had them loaded — in one case the game
+> died 13 seconds after the swap, with an access violation consistent with a
+> corrupted live pointer. `modsync` got a hardened, unconditional guard in
+> response; the `gamesync mods` folder layer still relies on this field.
+>
+> Slay the Spire 2 gets its process name filled in automatically. For anything
+> else, edit `~/.local/share/gamesync/mods.json` and set the executable
+> Proton runs:
 >
 > ```json
 > { "Hollow Knight": { "path": "/home/deck/…/Mods",
@@ -282,10 +296,16 @@ Mod roots are **device-local**, because install paths differ between machines:
 ```sh
 gamesync mods add "Slay the Spire 2" ~/path/to/mods
 gamesync mods list
+gamesync mods sync               # pull then push, conflict-aware
 ```
 
 Slay the Spire 2 is auto-detected from its mod-manager config or the common
 install locations, so you often need not add it by hand.
+
+**Close the game before syncing mods.** Replacing files a game has already
+loaded can crash it — not theoretical, it is why the running-game guard exists.
+See the process-match warning under
+[A game whose mod folder you want synced](#a-game-whose-mod-folder-you-want-synced).
 
 ### 9. Buttons and Steam shortcuts (optional)
 

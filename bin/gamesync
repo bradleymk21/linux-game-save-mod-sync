@@ -31,6 +31,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,7 +39,7 @@ from pathlib import Path
 # REMOTE/tools/{gamesync,VERSION} (VERSION with --ignore-times!), and append
 # an entry to REMOTE/tools/CHANGELOG.md. Machines auto-update on any command
 # when the remote VERSION is higher than their own.
-VERSION = 16
+VERSION = 23
 ACTION_REQUIRED = 2
 
 APP = "com.github.mtkennerly.ludusavi"
@@ -652,20 +653,36 @@ def extract_mod_bundle(archive: Path, manifest: dict, stage: Path) -> None:
 def remote_mod_inbox(name: str) -> tuple[str, list[dict]]:
     """Return the per-game cloud install queue and its pending zip files."""
     remote = f"{REMOTE}/mod-inbox/{mod_slug(name)}"
-    # MEGA permits duplicate names; keep only the newest node before listing.
-    subprocess.run(
-        [RCLONE, "dedupe", "--dedupe-mode", "newest", remote],
-        capture_output=True, text=True, timeout=120,
-    )
-    proc = subprocess.run(
-        [RCLONE, "lsjson", remote], capture_output=True, text=True, timeout=120,
-    )
+    # Normal case is one MEGA login. Only pay for dedupe + a second listing
+    # when the first listing proves duplicate names actually exist.
+    def list_remote():
+        return subprocess.run(
+            [RCLONE, "lsjson", remote], capture_output=True, text=True,
+            timeout=120,
+        )
+
+    proc = list_remote()
     if proc.returncode != 0:
         return remote, []
     try:
         entries = json.loads(proc.stdout)
     except ValueError as exc:
         raise ValueError(f"invalid mod inbox listing for {name}: {exc}")
+    names = [str(item.get("Name", "")) for item in entries
+             if isinstance(item, dict)]
+    if len(names) != len(set(names)):
+        subprocess.run(
+            [RCLONE, "dedupe", "--dedupe-mode", "newest", remote],
+            capture_output=True, text=True, timeout=120,
+        )
+        proc = list_remote()
+        if proc.returncode != 0:
+            return remote, []
+        try:
+            entries = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise ValueError(f"invalid post-dedupe inbox listing for "
+                             f"{name}: {exc}")
     pending = [
         item for item in entries
         if (isinstance(item, dict) and not item.get("IsDir") and
@@ -721,11 +738,15 @@ def validate_sts2_inbox_zip(archive: Path, extract_to: Path) -> tuple[str, Path]
     return mod_id, extract_to / mod_id
 
 
-def install_mod_inbox(name: str, root: Path) -> tuple[str, list[str]]:
+def install_mod_inbox(
+        name: str, root: Path,
+        prefetched: tuple[str, list[dict]] | None = None,
+) -> tuple[str, list[str]]:
     """Atomically merge queued StS2 packages into the configured mod root."""
     if name != "Slay the Spire 2":
         return "", []
-    remote, pending = remote_mod_inbox(name)
+    remote, pending = prefetched if prefetched is not None \
+        else remote_mod_inbox(name)
     if not pending:
         return remote, []
     out(f"  cloud install queue: {len(pending)} package(s)")
@@ -809,8 +830,11 @@ def finish_mod_inbox(remote: str, names: list[str]) -> None:
         )
 
 
-def push_mod_root(name: str, entry: dict,
-                  process_inbox: bool = True) -> str:
+def push_mod_root(
+        name: str, entry: dict, process_inbox: bool = True,
+        own_manifest: dict | None = None,
+        prefetched_inbox: tuple[str, list[dict]] | None = None,
+) -> str:
     """Publish one configured mod root. Returns pushed, skipped, or failed."""
     out(f"\n:: {name}")
     root = Path(entry.get("path", "")).expanduser()
@@ -824,13 +848,20 @@ def push_mod_root(name: str, entry: dict,
     inbox_remote, inbox_items = "", []
     try:
         if process_inbox:
-            inbox_remote, inbox_items = install_mod_inbox(name, root)
+            inbox_remote, inbox_items = install_mod_inbox(
+                name, root, prefetched=prefetched_inbox)
         archive, manifest = create_mod_bundle(name, root)
     except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
         out(f"  ✗ could not package mods: {exc}")
         return "failed"
     total = sum(i["size"] for i in manifest["files"].values())
     out(f"  local: {len(manifest['files'])} files, {fmt_bytes(total)}")
+    if (own_manifest is not None and
+            own_manifest.get("fingerprint") == manifest["fingerprint"]):
+        out(f"  ✓ already published fingerprint "
+            f"{manifest['fingerprint'][:12]}")
+        finish_mod_inbox(inbox_remote, inbox_items)
+        return "skipped"
     base = f"{REMOTE}/{MACHINE}/mods/{manifest['slug']}"
     obj = f"{base}/{manifest['archive']}"
     # Immutable content object first; publish the small manifest last.
@@ -851,24 +882,43 @@ def push_mod_root(name: str, entry: dict,
     return "pushed"
 
 
-def cmd_mods_push() -> None:
+def cmd_mods_push(
+        prefetched_own: dict[str, dict | None] | None = None,
+        prefetched_inboxes: dict[str, tuple[str, list[dict]]] | None = None,
+        combined: bool = False,
+) -> None:
     start_log("mods-push")
     config = load_mod_roots()
     if not config:
         die("no mod roots configured; use: gamesync mods add <game> <path>")
     pushed, skipped, failed = [], [], []
     for name, entry in config.items():
-        result = push_mod_root(name, entry)
+        own = (prefetched_own or {}).get(name)
+        inbox = (prefetched_inboxes or {}).get(name)
+        if prefetched_own is None or (
+                name == "Slay the Spire 2" and prefetched_inboxes is None):
+            # Standalone `mods push`: overlap the two independent MEGA
+            # reads. `mods sync` has already prefetched these with pull data.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                own_future = pool.submit(remote_mod_manifest, MACHINE, name)
+                inbox_future = (pool.submit(remote_mod_inbox, name)
+                                if name == "Slay the Spire 2" else None)
+                own = own_future.result()
+                inbox = inbox_future.result() if inbox_future else None
+        result = push_mod_root(
+            name, entry, own_manifest=own, prefetched_inbox=inbox)
         {"pushed": pushed, "skipped": skipped, "failed": failed}[result].append(name)
     out(f"\n:: Mod push summary — uploaded: {len(pushed)}, "
         f"skipped: {len(skipped)}, failed: {len(failed)}")
-    report_state("mods-push", {
-        "pushed": pushed, "skipped": skipped, "failed": failed,
-    })
+    if not combined or failed:
+        report_state("mods-push", {
+            "pushed": pushed, "skipped": skipped, "failed": failed,
+        })
     if failed:
         notify(f"Mod push failed: {', '.join(failed)}", urgent=True)
         sys.exit(1)
-    notify(f"Mod push complete: {', '.join(pushed) or 'nothing'}")
+    if not combined:
+        notify(f"Mod push complete: {', '.join(pushed) or 'nothing'}")
 
 
 def cmd_mods_remove_item(name: str, item: str) -> None:
@@ -899,8 +949,10 @@ def cmd_mods_remove_item(name: str, item: str) -> None:
             tar.add(target, arcname=item, recursive=True)
         target.rename(quarantine)
         out(f"Safety backup: {safety}")
-        result = push_mod_root(name, entry, process_inbox=False)
-        if result != "pushed":
+        own = remote_mod_manifest(MACHINE, name)
+        result = push_mod_root(
+            name, entry, process_inbox=False, own_manifest=own)
+        if result not in ("pushed", "skipped"):
             raise RuntimeError(f"publication returned {result}")
     except Exception as exc:
         if quarantine.exists() and not target.exists():
@@ -914,18 +966,36 @@ def cmd_mods_remove_item(name: str, item: str) -> None:
     out(f"✓ Removed '{item}' from '{name}' and published the verified snapshot")
 
 
-def cmd_mods_pull(dry_run: bool = False, force: bool = False) -> None:
+def cmd_mods_pull(
+        dry_run: bool = False, force: bool = False,
+        prefetched_ancestors: dict | None = None,
+        prefetched_peers: dict[str, dict | None] | None = None,
+        combined: bool = False,
+) -> None:
     start_log("mods-pull")
     config = load_mod_roots()
     if not config:
         die("no mod roots configured; use: gamesync mods add <game> <path>")
-    ancestors = fetch_mod_ancestors()
+    if prefetched_ancestors is None or prefetched_peers is None:
+        # Ancestor and per-game manifests are independent small reads.
+        with ThreadPoolExecutor(max_workers=max(2, len(config) + 1)) as pool:
+            ancestor_future = pool.submit(fetch_mod_ancestors)
+            peer_futures = {
+                name: pool.submit(remote_mod_manifest, PEER, name)
+                for name in config
+            }
+            ancestors = ancestor_future.result()
+            peers = {name: future.result()
+                     for name, future in peer_futures.items()}
+    else:
+        ancestors = prefetched_ancestors
+        peers = prefetched_peers
     dirty = False
     restored, skipped, blocked, failed = [], [], [], []
     for name, entry in config.items():
         out(f"\n:: {name}")
         root = Path(entry.get("path", "")).expanduser()
-        peer = remote_mod_manifest(PEER, name)
+        peer = peers.get(name)
         if peer is None:
             out(f"  – no valid {PEER} mod snapshot")
             skipped.append(name)
@@ -1040,18 +1110,58 @@ def cmd_mods_pull(dry_run: bool = False, force: bool = False) -> None:
     out(f"\n:: Mod pull summary — restored: {len(restored)}, "
         f"skipped: {len(skipped)}, action required: {len(blocked)}, "
         f"failed: {len(failed)}")
-    report_state("mods-pull", {
-        "restored": restored, "skipped": skipped,
-        "action_required": blocked, "failed": failed,
-        "dry_run": dry_run, "force": force,
-    })
+    if not combined or failed or blocked:
+        report_state("mods-pull", {
+            "restored": restored, "skipped": skipped,
+            "action_required": blocked, "failed": failed,
+            "dry_run": dry_run, "force": force,
+        })
     if failed:
         notify(f"Mod pull failed: {', '.join(failed)}", urgent=True)
         sys.exit(1)
     if blocked:
         notify(f"Mod pull needs a decision: {', '.join(blocked)}", urgent=True)
         sys.exit(ACTION_REQUIRED)
-    notify(f"Mod pull complete: {', '.join(restored) or 'nothing'}")
+    if not combined:
+        notify(f"Mod pull complete: {', '.join(restored) or 'nothing'}")
+
+
+def cmd_mods_sync() -> None:
+    """Conflict-aware pull then push with one update check and one read wave."""
+    config = load_mod_roots()
+    if not config:
+        die("no mod roots configured; use: gamesync mods add <game> <path>")
+    # All decision inputs are independent and tiny. Fetch them in one MEGA
+    # wave; each rclone process otherwise pays its own 3-5 second login.
+    with ThreadPoolExecutor(max_workers=max(4, len(config) * 3 + 1)) as pool:
+        ancestor_future = pool.submit(fetch_mod_ancestors)
+        peer_futures = {
+            name: pool.submit(remote_mod_manifest, PEER, name)
+            for name in config
+        }
+        own_futures = {
+            name: pool.submit(remote_mod_manifest, MACHINE, name)
+            for name in config
+        }
+        inbox_futures = {
+            name: pool.submit(remote_mod_inbox, name)
+            for name in config if name == "Slay the Spire 2"
+        }
+        ancestors = ancestor_future.result()
+        peers = {name: future.result()
+                 for name, future in peer_futures.items()}
+        own = {name: future.result()
+               for name, future in own_futures.items()}
+        inboxes = {name: future.result()
+                   for name, future in inbox_futures.items()}
+    # cmd_mods_pull exits with ACTION_REQUIRED/failed before push, preserving
+    # the one-click workflow's conflict safety.
+    cmd_mods_pull(
+        prefetched_ancestors=ancestors, prefetched_peers=peers, combined=True)
+    cmd_mods_push(
+        prefetched_own=own, prefetched_inboxes=inboxes, combined=True)
+    report_state("mods-sync", {"result": "ok"})
+    notify("Mod sync complete")
 
 
 def cmd_mods_status() -> None:
@@ -1127,7 +1237,7 @@ def install_syncmods_shortcut() -> None:
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=Sync Mods\n"
-        "Comment=Sync game mods both ways (modsync + gamesync mods pull/push)\n"
+        "Comment=Sync game mods both ways (modsync + conflict-aware folder sync)\n"
         "Icon=folder-download\n"
         f"TryExec={target}\n"
         f"Exec={target}\n"
@@ -1150,6 +1260,8 @@ def cmd_mods(argv: list) -> None:
     rest = argv[1:]
     if action == "push":
         cmd_mods_push()
+    elif action == "sync":
+        cmd_mods_sync()
     elif action == "pull":
         cmd_mods_pull(dry_run="--dry-run" in rest, force="--force" in rest)
     elif action == "status":
@@ -1989,13 +2101,13 @@ def main() -> None:
         sys.exit(1)
     if not args or args[0] in ("-h", "--help"):
         print("usage: gamesync {push|pull [--dry-run] [--force]|status|"
-              "games [add|remove <name>]|mods {push|pull|status|list|add|"
+              "games [add|remove <name>]|mods {sync|push|pull|status|list|add|"
               "remove|remove-item}|snapshots|update|release|doctor}")
         sys.exit(0 if args else 1)
     cmd = args[0]
     if (cmd in ("push", "pull", "update", "release") or
             (cmd == "mods" and len(args) > 1 and
-             args[1] in ("push", "pull", "remove-item"))):
+             args[1] in ("sync", "push", "pull", "remove-item"))):
         acquire_lock()
     # update/release are explicit publishing ops; everything else self-updates
     if cmd not in ("update", "release"):

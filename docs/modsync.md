@@ -50,20 +50,22 @@ be in ONE of the two, never both. Saves are gamesync's, never modsync's.
 1. Run `gamesync update`; the complete verified bundle installs modsync and
    the Sync Mods launchers. For a machine missing GameSync entirely, use the
    bootstrap procedure in `mega:gamesync/tools/README.md`.
-2. Steam launch options per game that needs launch-time syncing:
-   - Palworld: `$HOME/.local/bin/modsync palworld %command%`
-     (modsync exports `WINEDLLOVERRIDES` for UE4SS itself)
+2. Palworld does **not** sync on every launch. Its Steam launch options are
+   only `WINEDLLOVERRIDES="dwmapi=n,b" %command%` for UE4SS injection.
+   Run **Sync Mods** manually with the game closed when mods need refreshing.
 3. If a game's install path differs on this machine, write
    `GAME_DIR="/actual/path"` to `~/.config/modsync/local/<game>.conf`.
 4. Run `modsync` once and read `~/.config/modsync/last-sync.log`.
 5. **Sync Mods** is installed automatically to the Desktop and app menu. It
-   holds the shared suite lock, runs modsync → folder pull → folder push, and
+   holds the shared suite lock, runs modsync → `gamesync mods sync`, and
    deliberately stops before push when pull reports **ACTION REQUIRED**.
 
 Normal modsync runs share GameSync's lock and refuse to modify Palworld while
-its Steam app is running. Launch-wrapper mode waits briefly for an active sync;
-if it cannot acquire the lock, it starts the game with the previous installed
-set instead of racing file changes. Cloud and local archives use safe-path and
+its Steam app is running. v22 detects the Steam systemd app scope and falls
+back through process environment, command line/app id, install path, and
+executable name checks; launch-wrapper mode is not exempt. If a legacy wrapper
+cannot acquire the lock, it starts the game with the previous installed set
+instead of racing file changes. Cloud and local archives use safe-path and
 symlink validation before extraction.
 
 ## Adding a game
@@ -85,6 +87,16 @@ the tool needs a new handler — the only per-game "code" cost.
 
 ## Changelog
 
+- v23 (2026-07-19, Deck): suite performance release. The one-click wrapper
+  uses `gamesync mods sync`, which combines conflict-aware folder pull/push,
+  fetches decision files in parallel, checks this machine's published
+  fingerprint before uploading, performs inbox dedupe only when duplicates
+  are actually present, and publishes one final heartbeat.
+- v22 (2026-07-19, Deck): fixed the Palworld-running guard after two crashes
+  during live mod replacement. Detection now uses the active Steam systemd
+  scope plus process environment, app-id command line, install path, and
+  executable-name fallbacks. Launch-wrapper mode no longer bypasses the
+  guard. Palworld is configured for manual Sync Mods, not launch-time sync.
 - v16 (2026-07-17, Mac publishing session): suite-version alignment for the
   GameSync fresh-home bootstrap hotfix; modsync behavior is unchanged from
   v15.

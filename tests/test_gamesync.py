@@ -12,16 +12,19 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent / "bin"
 
 
+SUITE_VERSION = 23
+
+
 def load_gamesync():
     os.environ["GAMESYNC_MACHINE"] = "steamdeck"
-    loader = SourceFileLoader("gamesync_v15", str(ROOT / "gamesync"))
-    spec = importlib.util.spec_from_loader("gamesync_v15", loader)
+    loader = SourceFileLoader("gamesync_under_test", str(ROOT / "gamesync"))
+    spec = importlib.util.spec_from_loader("gamesync_under_test", loader)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-class GameSyncV16Tests(unittest.TestCase):
+class GameSyncTests(unittest.TestCase):
     def test_mod_conflict_exits_action_required(self):
         gs = load_gamesync()
         with tempfile.TemporaryDirectory() as td:
@@ -91,7 +94,7 @@ class GameSyncV16Tests(unittest.TestCase):
             (bindir / "gamesync").write_text(
                 "#!/bin/sh\n"
                 f"printf '%s\\n' \"$*\" >>'{calls}'\n"
-                "if [ \"$1 $2\" = 'mods pull' ]; then exit 2; fi\n"
+                "if [ \"$1 $2\" = 'mods sync' ]; then exit 2; fi\n"
                 "exit 0\n"
             )
             for path in bindir.iterdir():
@@ -110,13 +113,38 @@ class GameSyncV16Tests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
             recorded = calls.read_text().splitlines()
-            self.assertEqual(recorded, ["mods pull"])
+            # v23 replaced the separate pull/push pair with one conflict-aware
+            # `mods sync`; the push must still never be reached.
+            self.assertEqual(recorded, ["mods sync"])
+            self.assertNotIn("mods push", recorded)
+
+    def test_mods_sync_does_not_push_after_action_required(self):
+        """The stop-before-push guarantee now lives inside cmd_mods_sync."""
+        gs = load_gamesync()
+        entry = {"path": "/nonexistent", "process_match": ""}
+        with (
+            mock.patch.object(gs, "start_log"),
+            mock.patch.object(gs, "load_mod_roots",
+                              return_value={"Test Game": entry}),
+            mock.patch.object(gs, "fetch_mod_ancestors", return_value={}),
+            mock.patch.object(gs, "remote_mod_manifest", return_value=None),
+            mock.patch.object(gs, "remote_mod_inbox", return_value=("", [])),
+            mock.patch.object(gs, "cmd_mods_pull",
+                              side_effect=SystemExit(gs.ACTION_REQUIRED)),
+            mock.patch.object(gs, "cmd_mods_push") as push,
+            mock.patch.object(gs, "report_state"),
+            mock.patch.object(gs, "notify"),
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                gs.cmd_mods_sync()
+        self.assertEqual(raised.exception.code, gs.ACTION_REQUIRED)
+        push.assert_not_called()
 
     def test_release_versions_and_forced_save_transfers(self):
         source = (ROOT / "gamesync").read_text()
         modsync = (ROOT / "modsync").read_text()
-        self.assertIn('VERSION = 16', source)
-        self.assertIn('MS_VERSION=16', modsync)
+        self.assertIn(f'VERSION = {SUITE_VERSION}', source)
+        self.assertIn(f'MS_VERSION={SUITE_VERSION}', modsync)
         self.assertIn('["sync", "--ignore-times", str(game_dir), dest]', source)
         self.assertIn('["sync", "--ignore-times", src, str(peer_cache)]', source)
         self.assertIn('"sync-mods-desktop", "modsync"]', source)

@@ -109,10 +109,10 @@ taking the peer (a tar.gz of local saves is kept in
 sides without syncing. A conflict or first-sync ambiguity exits with code 2
 and appears as **ACTION REQUIRED**, never as a successful pull.
 
-## Mod sync (v8)
+## Mod sync (v23)
 
 Mod files use a separate, generic layer and never enter Ludusavi save
-backups. Commands are `gamesync mods push`, `gamesync mods pull`,
+backups. Commands are `gamesync mods sync`, `gamesync mods push`, `gamesync mods pull`,
 `gamesync mods pull --dry-run`, `gamesync mods status`, and `gamesync mods
 list`. The **Mod Sync** desktop button offers the same actions plus a
 confirmation-gated **Force Pull** for deliberately choosing the peer. Mod roots
@@ -130,9 +130,11 @@ push or pull. Mod sync transfers files only; device-specific mod-manager
 profiles/settings are not synchronized.
 
 The daily **Sync Mods** button holds the shared suite lock and runs modsync →
-folder-mod pull → folder-mod push. If pull reports a conflict or first-sync
-ambiguity, it exits as **ACTION REQUIRED** and the push is intentionally not
-started. Folder-mod removal is handled by
+`gamesync mods sync`. The latter performs folder-mod pull → push in one
+process and one parallel remote-read wave. If pull reports a conflict or
+first-sync ambiguity, it exits as **ACTION REQUIRED** and push is intentionally
+not performed. An unchanged local fingerprint already published by this
+machine skips the immutable object and manifest uploads. Folder-mod removal is handled by
 `gamesync mods remove-item "<game>" "<top-level item>"`: it safety-archives
 and quarantines the item, publishes the verified snapshot, and restores the
 local item automatically if publication fails.
@@ -141,7 +143,7 @@ The user-facing cloud drop folder is `gamesync/Mods to install/`. The Mac
 `megamods` launch agent identifies supported packages and routes Palworld
 archives to `modsync/palworld/archives/` or normalized Slay the Spire 2
 packages to `mod-inbox/slay-the-spire-2/`. On the next **Sync Mods** run,
-`gamesync mods push` installs queued StS2 packages into the configured local
+`gamesync mods sync` installs queued StS2 packages into the configured local
 mod root with a safety backup, publishes the verified whole-folder snapshot,
 and only then moves the queue item to `added/`.
 
