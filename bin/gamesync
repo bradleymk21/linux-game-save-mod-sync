@@ -35,11 +35,20 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+# PEP 604 annotations ("X | None") are evaluated when each def executes, so an
+# older interpreter fails at import with an opaque TypeError. Say why instead.
+if sys.version_info < (3, 10):
+    sys.exit(
+        "gamesync requires Python 3.10 or newer (found "
+        f"{sys.version_info.major}.{sys.version_info.minor}). "
+        "The code uses PEP 604 'X | None' type annotations."
+    )
+
 # Bump this on every change, upload the script AND the new number to
 # REMOTE/tools/{gamesync,VERSION} (VERSION with --ignore-times!), and append
 # an entry to REMOTE/tools/CHANGELOG.md. Machines auto-update on any command
 # when the remote VERSION is higher than their own.
-VERSION = 23
+VERSION = 24
 ACTION_REQUIRED = 2
 
 APP = "com.github.mtkennerly.ludusavi"
@@ -94,6 +103,7 @@ MOD_BACKUPS = BASE / "mod-backups" / (MACHINE or "unknown")
 MOD_CACHE = BASE / "mod-cache" / (PEER or "unknown")
 MOD_INBOX_CACHE = BASE / "mod-inbox-cache"
 MOD_SAFETY = SAFETY / "mods"
+INSTALLED_RELEASE = BASE / "installed-release.json"
 LUDUSAVI_CFG_DIR = HOME / ".var/app" / APP / "config/ludusavi"
 
 PREFIX_RE = re.compile(r"^(?P<prefix>/.*?/compatdata/\d+)/pfx/")
@@ -480,6 +490,18 @@ def load_mod_roots() -> dict:
     return config
 
 
+def warn_if_unguarded(name: str, entry: dict, indent: str = "  ") -> None:
+    """An empty process_match makes mod_root_busy always answer "not running",
+    so the close-the-game-first check silently protects nothing. Replacing
+    files a game has already loaded has crashed Palworld before, so say the
+    cover is missing rather than implying it exists."""
+    if entry.get("process_match"):
+        return
+    out(f"{indent}⚠ no process match set for {name!r} — the running-game "
+        f"check cannot protect it. Close the game yourself, or set one:")
+    out(f"{indent}    gamesync mods add {name!r} <path> --process <executable>")
+
+
 def mod_root_busy(entry: dict):
     """PID if the configured game appears to be running, otherwise None."""
     token = entry.get("process_match", "").encode()
@@ -841,6 +863,7 @@ def push_mod_root(
     if not root.is_dir():
         out(f"  – mod root not found: {root}")
         return "skipped"
+    warn_if_unguarded(name, entry)
     pid = mod_root_busy(entry)
     if pid:
         out(f"  ✗ game appears to be running (pid {pid})")
@@ -934,6 +957,7 @@ def cmd_mods_remove_item(name: str, item: str) -> None:
     target = root / item
     if not target.exists() or target.is_symlink():
         die(f"mod item not found or unsafe: {target}")
+    warn_if_unguarded(name, entry, indent="")
     pid = mod_root_busy(entry)
     if pid:
         die(f"game appears to be running (pid {pid}); close it first")
@@ -1000,6 +1024,7 @@ def cmd_mods_pull(
             out(f"  – no valid {PEER} mod snapshot")
             skipped.append(name)
             continue
+        warn_if_unguarded(name, entry)
         pid = mod_root_busy(entry)
         if pid:
             out(f"  ✗ game appears to be running (pid {pid})")
@@ -1273,17 +1298,32 @@ def cmd_mods(argv: list) -> None:
         for name, entry in config.items():
             root = Path(entry.get("path", "")).expanduser()
             out(f"  {'✓' if root.is_dir() else '?'} {name}: {root}")
-        out("Manage with: gamesync mods add <game> <path> | remove <game>")
+        out("Manage with: gamesync mods add <game> <path> [--process <exe>] | remove <game>")
     elif action == "add" and len(rest) >= 2:
         start_log("mods-add")
+        # --process <executable> feeds mod_root_busy, which is the only thing
+        # standing between a sync and a running game's loaded files.
+        process = ""
+        if "--process" in rest:
+            at = rest.index("--process")
+            if at + 1 >= len(rest):
+                die("--process needs an executable name, e.g. --process game.exe")
+            process = rest[at + 1]
+            rest = rest[:at] + rest[at + 2:]
+        if len(rest) < 2:
+            die("usage: gamesync mods add <game> <path> [--process <executable>]")
         name = rest[0]
         root = Path(" ".join(rest[1:])).expanduser().resolve()
         if not root.is_dir():
             die(f"mod root is not a directory: {root}")
         config = load_mod_roots()
-        config[name] = {"path": str(root), "process_match": ""}
+        config[name] = {"path": str(root), "process_match": process}
         save_mod_roots(config)
         out(f"✓ Added mod root '{name}': {root}")
+        if process:
+            out(f"  running-game guard: matches {process!r}")
+        else:
+            warn_if_unguarded(name, config[name])
     elif action == "remove" and rest:
         start_log("mods-remove")
         name = " ".join(rest)
@@ -1301,7 +1341,7 @@ def cmd_mods(argv: list) -> None:
         out("✓ Mod Sync button installed")
     else:
         out("usage: gamesync mods {push|pull [--dry-run] [--force]|status|"
-            "list|add <game> <path>|remove <game>|"
+            "list|add <game> <path> [--process <exe>]|remove <game>|"
             "remove-item <game> <item>|install-button}")
         sys.exit(1)
 
@@ -1897,15 +1937,61 @@ def cmd_update() -> None:
             else:
                 dest.unlink(missing_ok=True)
         die(f"bundle installation failed and was rolled back: {exc}")
-    if "modsync-ui" in staged:
-        install_modsync_shortcut()
-    if "sync-mods-desktop" in staged:
-        install_syncmods_shortcut()
+    # Desktop entries are for the gaming machines; an upload station has no
+    # use for Linux launcher files.
+    if MACHINE is not None:
+        if "modsync-ui" in staged:
+            install_modsync_shortcut()
+        if "sync-mods-desktop" in staged:
+            install_syncmods_shortcut()
+    if release:
+        record_installed_release(release.get("version"))
     label = f"v{release.get('version', '?')}" if release else "(legacy)"
     out(f"✓ Updated {len(staged)} file(s) to release {label}")
 
 
-def cmd_release() -> None:
+def record_installed_release(version) -> None:
+    """Remember which release this machine last installed. cmd_release uses it
+    to refuse publishing from a bundle that predates the remote."""
+    try:
+        version = int(version)
+    except (TypeError, ValueError):
+        return
+    try:
+        INSTALLED_RELEASE.write_text(json.dumps({
+            "version": version,
+            "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }) + "\n")
+    except OSError as exc:
+        log(f"could not record installed release: {exc}")
+
+
+def installed_release_version():
+    """The release version last installed here, or None if never recorded."""
+    try:
+        data = json.loads(INSTALLED_RELEASE.read_text())
+        return int(data["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def remote_release_hashes() -> dict:
+    """name -> sha256 for the release currently published on the remote."""
+    proc = subprocess.run(
+        [RCLONE, "cat", f"{REMOTE}/tools/release.json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return {}
+    return {name: meta.get("sha256")
+            for name, meta in data.get("files", {}).items()}
+
+
+def cmd_release(assume_yes: bool = False) -> None:
     """Publish the local bundle as the new release: upload all files,
     release.json with SHA-256 hashes, and VERSION. CHANGELOG.md must still
     be appended manually — this command reminds you."""
@@ -1935,6 +2021,38 @@ def cmd_release() -> None:
     match = re.search(r"^MS_VERSION=(\d+)$", modsync_text, re.MULTILINE)
     if not match or int(match.group(1)) != VERSION:
         die("modsync MS_VERSION must match GameSync VERSION for a suite release")
+
+    # A version number cannot distinguish "newer" from "merely higher".
+    # Bumping VERSION on a stale bundle satisfies the check above and
+    # republishes old code as an upgrade, which every machine then installs.
+    # Two guards, because either alone has a blind spot.
+    for name in BUNDLE_FILES:
+        if not (bindir / name).is_file():
+            die(f"bundle file missing: {bindir / name}")
+    installed = installed_release_version()
+    if installed is not None and installed < remote_version:
+        die(f"this machine last installed v{installed} but the remote is at "
+            f"v{remote_version} — it is behind, not ahead. Run "
+            f"'gamesync update' first, then re-apply your changes.")
+    published = remote_release_hashes()
+    if published:
+        changed = [name for name in BUNDLE_FILES
+                   if sha256_file(bindir / name) != published.get(name)]
+        if not changed:
+            die(f"every bundle file is identical to published v{remote_version}"
+                "; there is nothing to release")
+        out(f":: {len(changed)} of {len(BUNDLE_FILES)} bundle files differ "
+            f"from published v{remote_version}")
+        for name in changed:
+            out(f"   ~ {name}")
+        # A normal release touches one or two files. Everything differing is
+        # the signature of a stale bundle, not of a suite-wide rewrite.
+        if len(changed) == len(BUNDLE_FILES) and installed is None \
+                and not assume_yes:
+            die("every bundle file differs and this machine has no record of "
+                "installing a release — it is probably stale rather than "
+                "ahead. Run 'gamesync update', or re-run with --yes if this "
+                "really is a whole-suite rewrite.")
 
     files = {}
     for name in BUNDLE_FILES:
@@ -1989,6 +2107,9 @@ def cmd_release() -> None:
         )
         if proc.returncode != 0:
             die(f"upload failed for {dst}: {proc.stderr.strip()[:120]}")
+    # This machine now holds exactly what it just published, so the staleness
+    # guard must not fire on the next release from here.
+    record_installed_release(VERSION)
     out(f"✓ Published release v{VERSION} "
         f"({len(files)} files, hashes in release.json)")
     out("→ Now append an entry to tools/CHANGELOG.md describing the change")
@@ -2094,8 +2215,11 @@ def cmd_doctor() -> None:
 def main() -> None:
     args = sys.argv[1:]
     # The Mac is an upload/inspection station, not a save-sync peer. Permit it
-    # to publish a tested bundle, but keep every runtime sync command blocked.
-    if MACHINE is None and args[:1] != ["release"]:
+    # to publish a tested bundle AND to keep that bundle current, but keep
+    # every runtime sync command blocked. A publisher that cannot update is a
+    # publisher that eventually ships a regression: before v24 the only machine
+    # allowed to release was the only one forbidden from updating.
+    if MACHINE is None and args[:1] not in (["release"], ["update"]):
         print(f"gamesync: unknown machine (home user '{HOME.name}'); "
               "expected 'deck' or 'bazzite'", file=sys.stderr)
         sys.exit(1)
@@ -2134,7 +2258,7 @@ def main() -> None:
     elif cmd == "update":
         cmd_update()
     elif cmd == "release":
-        cmd_release()
+        cmd_release(assume_yes="--yes" in args[1:])
     elif cmd == "doctor":
         cmd_doctor()
     else:

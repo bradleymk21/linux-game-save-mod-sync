@@ -23,7 +23,7 @@
 # publishes the script to the cloud; other machines self-update.
 set -uo pipefail
 
-MS_VERSION=23
+MS_VERSION=24
 REMOTE_ROOT="mega:gamesync/modsync"
 SUITE_ROOT="${REMOTE_ROOT%/modsync}"
 CONF_DIR="$HOME/.config/modsync"

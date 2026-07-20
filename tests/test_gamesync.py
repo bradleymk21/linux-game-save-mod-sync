@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent / "bin"
 
 
-SUITE_VERSION = 23
+SUITE_VERSION = 24
 
 
 def load_gamesync():
@@ -139,6 +139,130 @@ class GameSyncTests(unittest.TestCase):
                 gs.cmd_mods_sync()
         self.assertEqual(raised.exception.code, gs.ACTION_REQUIRED)
         push.assert_not_called()
+
+    def _fake_bindir(self, home: Path, ms_version: int):
+        """A complete bundle on disk, as cmd_release expects to find one."""
+        bindir = home / ".local/bin"
+        bindir.mkdir(parents=True)
+        for name in ("gamesync", "gamesync-gamemode", "gs-push", "gs-pull",
+                     "modsync-ui", "sync-mods-desktop"):
+            (bindir / name).write_text(f"# {name}\n")
+        (bindir / "modsync").write_text(f"#!/bin/bash\nMS_VERSION={ms_version}\n")
+        return bindir
+
+    def test_release_refuses_when_machine_is_behind_remote(self):
+        """A higher VERSION on a stale bundle must not republish old code.
+
+        Reproduces the real near-miss: a station sitting on v16 that bumps its
+        version and publishes, silently reverting everything released since.
+        """
+        gs = load_gamesync()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._fake_bindir(home, ms_version=gs.VERSION)
+            gs.HOME = home
+            gs.INSTALLED_RELEASE = home / "installed-release.json"
+            gs.record_installed_release(16)
+            self.assertEqual(gs.installed_release_version(), 16)
+            messages = []
+            with (
+                mock.patch.object(gs, "start_log"),
+                mock.patch.object(gs, "ensure_dirs"),
+                mock.patch.object(gs, "notify"),
+                mock.patch.object(gs, "out", side_effect=messages.append),
+                mock.patch.object(gs, "log"),
+                mock.patch.object(gs, "subprocess") as sub,
+            ):
+                # py_compile succeeds; `rclone cat tools/VERSION` reports 23.
+                sub.run.return_value = mock.Mock(
+                    returncode=0, stdout="23\n", stderr="")
+                with self.assertRaises(SystemExit) as raised:
+                    gs.cmd_release()
+        self.assertEqual(raised.exception.code, 1)
+        said = " ".join(messages)
+        # It must stop for the right reason, and never upload anything.
+        self.assertIn("last installed v16", said)
+        self.assertIn("behind, not ahead", said)
+        for call in sub.run.call_args_list:
+            self.assertNotIn("copyto", call.args[0])
+
+    def test_release_proceeds_when_bundle_is_current(self):
+        """The staleness guard must not block a legitimate release."""
+        gs = load_gamesync()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            bindir = self._fake_bindir(home, ms_version=gs.VERSION)
+            gs.HOME = home
+            gs.INSTALLED_RELEASE = home / "installed-release.json"
+            gs.record_installed_release(23)          # current with the remote
+            published = {name: gs.sha256_file(bindir / name)
+                         for name in gs.BUNDLE_FILES}
+            published["gamesync"] = "differs-because-this-is-the-edit"
+            messages = []
+            with (
+                mock.patch.object(gs, "start_log"),
+                mock.patch.object(gs, "ensure_dirs"),
+                mock.patch.object(gs, "notify"),
+                mock.patch.object(gs, "out", side_effect=messages.append),
+                mock.patch.object(gs, "log"),
+                mock.patch.object(gs, "remote_release_hashes",
+                                  return_value=published),
+                mock.patch.object(gs, "record_installed_release"),
+                mock.patch.object(gs, "subprocess") as sub,
+            ):
+                sub.run.return_value = mock.Mock(
+                    returncode=0, stdout="23\n", stderr="")
+                gs.cmd_release()
+        said = " ".join(messages)
+        self.assertIn("1 of 7 bundle files differ", said)
+        self.assertIn("Published release v24", said)
+
+    def test_mods_add_records_and_warns_about_process_match(self):
+        gs = load_gamesync()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "mods"
+            root.mkdir()
+            saved = {}
+            with (
+                mock.patch.object(gs, "start_log"),
+                mock.patch.object(gs, "load_mod_roots", return_value={}),
+                mock.patch.object(gs, "save_mod_roots",
+                                  side_effect=saved.update),
+                mock.patch.object(gs, "out") as out,
+            ):
+                gs.cmd_mods(["add", "Test Game", str(root),
+                             "--process", "TestGame.exe"])
+            self.assertEqual(saved["Test Game"]["process_match"],
+                             "TestGame.exe")
+            printed = " ".join(str(c.args[0]) for c in out.call_args_list)
+            self.assertNotIn("no process match set", printed)
+
+            saved.clear()
+            with (
+                mock.patch.object(gs, "start_log"),
+                mock.patch.object(gs, "load_mod_roots", return_value={}),
+                mock.patch.object(gs, "save_mod_roots",
+                                  side_effect=saved.update),
+                mock.patch.object(gs, "out") as out,
+            ):
+                gs.cmd_mods(["add", "Test Game", str(root)])
+            self.assertEqual(saved["Test Game"]["process_match"], "")
+            printed = " ".join(str(c.args[0]) for c in out.call_args_list)
+            self.assertIn("no process match set", printed)
+
+    def test_update_is_permitted_on_an_unrecognised_machine(self):
+        """The publishing station must be able to keep itself current."""
+        source = (ROOT / "gamesync").read_text()
+        self.assertIn(
+            'if MACHINE is None and args[:1] not in (["release"], ["update"]):',
+            source)
+
+    def test_python_version_floor_is_stated(self):
+        source = (ROOT / "gamesync").read_text()
+        self.assertIn("if sys.version_info < (3, 10):", source)
+        # The guard must precede the first PEP 604 annotation it protects.
+        self.assertLess(source.index("sys.version_info < (3, 10)"),
+                        source.index("-> Path | None"))
 
     def test_release_versions_and_forced_save_transfers(self):
         source = (ROOT / "gamesync").read_text()
