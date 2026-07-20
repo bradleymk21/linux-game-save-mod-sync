@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Sync Mods — one click syncs mods for everything, BOTH WAYS:
+#   1. modsync            — assembles Palworld mods (workshop + Nexus + cloud)
+#   2. gamesync mods pull — takes the other device's mod-folder changes
+#   3. gamesync mods push — publishes this device's mod-folder changes
+# Then an OPTIONAL removal prompt (Enter/Cancel skips — daily flow is
+# unchanged): pick a game, pick a mod, confirm — archive/workshop mods go
+# through `modsync remove` (blocked on all machines), gamesync folder mods
+# are safety-tarred, deleted, and the deletion pushed.
+# Shows a LIVE progress window while syncing, then the full report.
+# Works on the desktop AND as a Steam (non-Steam app) shortcut in Game
+# Mode. In Game Mode zenity often cannot open a window (rc>1) while
+# kdialog can — every dialog is rc-checked with a kdialog fallback.
+# Env: SYNC_MODS_UI=zenity|kdialog|terminal forces a UI (testing);
+#      SYNC_MODS_PROMPT_ONLY=1 skips the sync and runs just the prompt.
+set -u
+# Steam launches shortcuts with a minimal environment; rebuild PATH.
+# /usr/bin before Steam's runtime paths so the OS zenity wins.
+export PATH="$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:/var/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+unset LD_PRELOAD
+export GAMESYNC_GAMEMODE=1
+
+LOGDIR="$HOME/.local/share/gamesync/logs"
+mkdir -p "$LOGDIR"
+LOG="$LOGDIR/sync-mods-last.log"
+MODS_JSON="$HOME/.local/share/gamesync/mods.json"
+REPORT_TOOL="none"
+
+do_sync() {
+    local rc=0
+    mkdir -p "$HOME/.local/share/gamesync"
+    exec 9>"$HOME/.local/share/gamesync/lock"
+    if ! flock -n 9; then
+        echo "Another GameSync operation is already running. Wait for it to finish."
+        return 1
+    fi
+    export GAMESYNC_LOCK_HELD=1
+    echo "===== Palworld (modsync — bidirectional) ====="
+    if ! modsync 2>&1; then
+        echo "-> FAILED; folder-mod pull/push was not started"
+        return 1
+    fi
+    echo
+    echo "===== Mod folders (gamesync mods pull) ====="
+    gamesync mods pull 2>&1
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+        echo "-> ACTION REQUIRED; push was intentionally not started"
+        return 2
+    elif [ "$rc" -ne 0 ]; then
+        echo "-> FAILED; push was intentionally not started"
+        return 1
+    fi
+    echo
+    echo "===== Mod folders (gamesync mods push) ====="
+    gamesync mods push 2>&1 || {
+        echo "-> FAILED"
+        return 1
+    }
+    return 0
+}
+
+last_line() { grep -v '^$' "$LOG" 2>/dev/null | tail -n1 | cut -c1-90; }
+
+kdialog_progress() {
+    QDBUS="$(command -v qdbus || command -v qdbus6 || command -v qdbus-qt5 || true)"
+    REF="$(kdialog --title "Sync Mods — working…" --progressbar "Starting sync…" 0 2>/dev/null || true)"
+    [ -n "$REF" ] && [ -n "$QDBUS" ] || return 1
+    while kill -0 "$WORKER" 2>/dev/null; do
+        L="$(last_line)"
+        [ -n "$L" ] && $QDBUS $REF setLabelText "$L" >/dev/null 2>&1
+        sleep 0.5
+    done
+    $QDBUS $REF close >/dev/null 2>&1
+}
+
+RC=0
+if [ -z "${SYNC_MODS_PROMPT_ONLY:-}" ]; then
+    : >"$LOG"
+    do_sync >>"$LOG" 2>&1 &
+    WORKER=$!
+
+    PRC=2
+    if command -v zenity >/dev/null 2>&1; then
+        {
+            echo "# Starting sync…"
+            while kill -0 "$WORKER" 2>/dev/null; do
+                L="$(last_line)"
+                [ -n "$L" ] && echo "# $L"
+                sleep 0.5
+            done
+            echo 100
+        } | zenity --progress --pulsate --auto-close --no-cancel \
+            --title="Sync Mods — working…" --text="Starting sync…" \
+            --width=700 2>/dev/null
+        PRC=${PIPESTATUS[1]}
+    fi
+    if [ "$PRC" -gt 1 ] && kill -0 "$WORKER" 2>/dev/null && command -v kdialog >/dev/null 2>&1; then
+        kdialog_progress || true
+    fi
+
+    wait "$WORKER"
+    RC=$?
+
+    if [ $RC -eq 0 ]; then
+        TITLE="Sync Mods — SUCCESS"
+    elif [ $RC -eq 2 ]; then
+        TITLE="Sync Mods — ACTION REQUIRED"
+    else
+        TITLE="Sync Mods — FAILED (details below)"
+    fi
+
+    echo "--- dialog debug: progress-zenity rc=$PRC, gamescope=$(pgrep -x gamescope >/dev/null && echo yes || echo no)" >>"$LOG"
+    DRC=2
+    if command -v zenity >/dev/null 2>&1; then
+        # NB: SteamOS zenity supports only minimal options.
+        zenity --text-info --title="$TITLE" --filename="$LOG" \
+            --width=1000 --height=620 2>>"$LOG"
+        DRC=$?
+        [ "$DRC" -le 1 ] && REPORT_TOOL="zenity"
+    fi
+    # 0 = OK, 1 = user closed — both mean the dialog SHOWED. >1 = never opened.
+    if [ "$DRC" -gt 1 ] && command -v kdialog >/dev/null 2>&1; then
+        echo "--- dialog debug: report-zenity rc=$DRC, falling back to kdialog" >>"$LOG"
+        kdialog --title "$TITLE" --textbox "$LOG" 1000 620 2>>"$LOG"
+        DRC=$?
+        [ "$DRC" -le 1 ] && REPORT_TOOL="kdialog"
+    fi
+    [ "$DRC" -gt 1 ] && cat "$LOG"
+fi
+
+# ------------------------------------------------------------ removal prompt
+# UI helpers return non-zero on cancel/skip; all take a title + items.
+UI="${SYNC_MODS_UI:-}"
+if [ -z "$UI" ]; then
+    case "$REPORT_TOOL" in
+        zenity|kdialog) UI="$REPORT_TOOL" ;;
+        *) if [ -t 0 ]; then UI="terminal"
+           elif command -v kdialog >/dev/null 2>&1; then UI="kdialog"
+           else UI="none"; fi ;;
+    esac
+fi
+
+ask_yesno() { # <question>
+    case "$UI" in
+        zenity)   zenity --question --title="Sync Mods" --text="$1" --width=400 2>/dev/null ;;
+        kdialog)  kdialog --title "Sync Mods" --yesno "$1" 2>/dev/null ;;
+        terminal) read -r -p "$1 [y/N] " a </dev/tty && [ "${a,,}" = y ] ;;
+        *) return 1 ;;
+    esac
+}
+
+pick_index() { # <title> <item...>  → prints 1-based index of choice
+    local title="$1"; shift
+    local i=0 args=() it sel
+    case "$UI" in
+        zenity)
+            for it in "$@"; do i=$((i+1)); args+=("$i" "$it"); done
+            sel="$(zenity --list --title="Sync Mods" --text="$title" \
+                --column="#" --column="Item" "${args[@]}" \
+                --width=700 --height=500 2>/dev/null)" || return 1
+            ;;
+        kdialog)
+            for it in "$@"; do i=$((i+1)); args+=("$i" "$it"); done
+            sel="$(kdialog --title "Sync Mods" --menu "$title" "${args[@]}" 2>/dev/null)" || return 1
+            ;;
+        terminal)
+            echo "$title" >/dev/tty
+            for it in "$@"; do i=$((i+1)); echo "  $i) $it" >/dev/tty; done
+            read -r -p "choice (Enter=cancel): " sel </dev/tty
+            ;;
+        *) return 1 ;;
+    esac
+    [ -n "$sel" ] && [ "$sel" -ge 1 ] 2>/dev/null && [ "$sel" -le $# ] || return 1
+    echo "$sel"
+}
+
+show_info() { # <text>
+    case "$UI" in
+        zenity)   zenity --info --title="Sync Mods" --text="$1" --width=500 2>/dev/null ;;
+        kdialog)  kdialog --title "Sync Mods" --msgbox "$1" 2>/dev/null ;;
+        terminal) echo "$1" >/dev/tty ;;
+    esac
+}
+
+removal_prompt() {
+    [ "$UI" = none ] && return 0
+    ask_yesno "Remove a mod from all machines?" || return 0
+    while :; do
+        # -- game menu: Palworld + every gamesync mod root
+        local games=("Palworld (modsync)") g idx
+        if [ -f "$MODS_JSON" ] && command -v jq >/dev/null 2>&1; then
+            while IFS= read -r g; do games+=("$g (gamesync folder)"); done \
+                < <(jq -r 'keys[]' "$MODS_JSON" 2>/dev/null)
+        fi
+        idx="$(pick_index "Remove a mod from which game?" "${games[@]}")" || break
+        if [ "$idx" -eq 1 ]; then
+            # -- Palworld via modsync list/remove
+            local types=() tokens=() displays=() line
+            while IFS='|' read -r t k d; do
+                types+=("$t"); tokens+=("$k"); displays+=("$d")
+            done < <(modsync list palworld 2>/dev/null)
+            [ ${#displays[@]} -gt 0 ] || { show_info "No removable Palworld mods found."; continue; }
+            idx="$(pick_index "Remove which Palworld mod?" "${displays[@]}")" || continue
+            local t="${types[$((idx-1))]}" k="${tokens[$((idx-1))]}" d="${displays[$((idx-1))]}"
+            ask_yesno "Remove '$d' on ALL machines?\n(A safety copy is kept; workshop items must also be unsubscribed in Steam.)" || continue
+            if out="$(modsync remove palworld "$t:$k" 2>&1)"; then
+                show_info "$out"
+            else
+                show_info "Removal FAILED:\n$out"
+            fi
+        else
+            # -- gamesync folder mod: core performs safety, publish, rollback
+            local gname="${games[$((idx-1))]% (gamesync folder)}"
+            local root; root="$(jq -r --arg g "$gname" '.[$g].path // empty' "$MODS_JSON" 2>/dev/null)"
+            [ -n "$root" ] && [ -d "$root" ] || { show_info "Mod folder for '$gname' not found on this machine."; continue; }
+            local items=() it
+            while IFS= read -r it; do items+=("$it"); done < <(ls -A "$root" 2>/dev/null)
+            [ ${#items[@]} -gt 0 ] || { show_info "'$gname' has no mods installed."; continue; }
+            idx="$(pick_index "Remove which '$gname' mod?" "${items[@]}")" || continue
+            it="${items[$((idx-1))]}"
+            ask_yesno "Remove '$it' from '$gname' and push the deletion?\n(A safety tar is kept locally.)" || continue
+            if out="$(gamesync mods remove-item "$gname" "$it" 2>&1)"; then
+                show_info "$out"
+            else
+                show_info "Removal FAILED and the local item was restored:\n$out"
+            fi
+        fi
+        ask_yesno "Remove another mod?" || break
+    done
+}
+
+removal_prompt
+exit $RC

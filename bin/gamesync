@@ -1,0 +1,2034 @@
+#!/usr/bin/env python3
+"""GameSync — sync non-Steam game saves between Bazzite and Steam Deck.
+
+Architecture:
+  push:  Ludusavi local backup -> rclone -> REMOTE/<machine>/saves
+  pull:  REMOTE/<peer>/saves -> rclone -> local cache -> Ludusavi restore
+         (with a temporary restore redirect translating the peer's Proton
+         prefix and home directory into this machine's equivalents)
+
+Freshness model (v6): decisions are content-based, never wall-clock-based.
+REMOTE/state/ancestors.json stores, per game, a fingerprint of the save
+content at the last successful synchronization of the pair. On pull, local
+live content and the peer backup are each compared against that ancestor:
+  peer == local            -> in sync (refresh ancestor)
+  local == ancestor        -> peer advanced: restore, ancestor := peer
+  peer  == ancestor        -> local advanced: skip, push from here
+  both differ / no record  -> conflict: skip and warn (--force takes peer)
+
+Ludusavi Cloud is never used (--no-cloud-sync everywhere).
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Bump this on every change, upload the script AND the new number to
+# REMOTE/tools/{gamesync,VERSION} (VERSION with --ignore-times!), and append
+# an entry to REMOTE/tools/CHANGELOG.md. Machines auto-update on any command
+# when the remote VERSION is higher than their own.
+VERSION = 16
+ACTION_REQUIRED = 2
+
+APP = "com.github.mtkennerly.ludusavi"
+REMOTE = os.environ.get("GAMESYNC_REMOTE", "mega:gamesync")
+
+# The game list lives in games.list, shared between machines via the remote
+# (one Ludusavi game name per line; manage with 'gamesync games add/remove').
+# Seed values used only when no games.list exists anywhere yet.
+DEFAULT_GAMES = [
+    "Slay the Spire 2",
+    # OnlineFix releases keep their real saves under
+    # pfx/drive_c/users/Public/Documents/OnlineFix/<appid>/Saves and only
+    # mirror to the steam/<id> path on exit — the game READS this one.
+    "Slay the Spire 2 (OnlineFix)",
+]
+
+HOME = Path.home()
+MACHINES = {"deck": "steamdeck", "bazzite": "bazzite"}
+MACHINE = os.environ.get("GAMESYNC_MACHINE") or MACHINES.get(HOME.name)
+if MACHINE not in ("steamdeck", "bazzite"):
+    MACHINE = None
+PEER = {"steamdeck": "bazzite", "bazzite": "steamdeck"}.get(MACHINE or "")
+
+
+# Steam Game Mode launches us with a minimal PATH (no bash profile), so
+# resolve rclone to an absolute path instead of trusting the environment.
+def _find_rclone() -> str:
+    found = shutil.which("rclone")
+    if found:
+        return found
+    for candidate in (HOME / ".local/bin/rclone",
+                      Path("/home/linuxbrew/.linuxbrew/bin/rclone"),
+                      Path("/var/home/linuxbrew/.linuxbrew/bin/rclone"),
+                      Path("/usr/bin/rclone")):
+        if candidate.is_file():
+            return str(candidate)
+    return "rclone"  # will fail loudly; doctor reports it
+
+
+RCLONE = _find_rclone()
+
+BASE = HOME / ".local/share/gamesync"
+GAMES_FILE = BASE / "games.list"
+LOGS = BASE / "logs"
+BACKUPS = BASE / "backups" / (MACHINE or "unknown")
+CACHE = BASE / "cache"
+TMP = BASE / "tmp"
+SAFETY = BASE / "safety"
+MOD_CONFIG = Path(os.environ.get(
+    "GAMESYNC_MODS_CONFIG", str(BASE / "mods.json")))
+MOD_BACKUPS = BASE / "mod-backups" / (MACHINE or "unknown")
+MOD_CACHE = BASE / "mod-cache" / (PEER or "unknown")
+MOD_INBOX_CACHE = BASE / "mod-inbox-cache"
+MOD_SAFETY = SAFETY / "mods"
+LUDUSAVI_CFG_DIR = HOME / ".var/app" / APP / "config/ludusavi"
+
+PREFIX_RE = re.compile(r"^(?P<prefix>/.*?/compatdata/\d+)/pfx/")
+
+RUN_LOG = None
+LOCK_HANDLE = None
+
+
+def log(message: str = "") -> None:
+    if RUN_LOG is not None:
+        with open(RUN_LOG, "a") as f:
+            f.write(f"[{datetime.now().isoformat(timespec='seconds')}] {message}\n")
+
+
+def out(message: str = "") -> None:
+    print(message, flush=True)
+    log(message)
+
+
+def die(message: str) -> None:
+    out(f"✗ {message}")
+    notify(f"GameSync failed: {message}", urgent=True)
+    sys.exit(1)
+
+
+def notify(message: str, urgent: bool = False) -> None:
+    if shutil.which("notify-send"):
+        args = ["notify-send", "-a", "GameSync"]
+        if urgent:
+            args += ["-u", "critical"]
+        subprocess.run(args + ["GameSync", message], check=False)
+
+
+def ensure_dirs() -> None:
+    for d in (LOGS, BACKUPS, CACHE, TMP, SAFETY, MOD_BACKUPS,
+              MOD_CACHE, MOD_INBOX_CACHE, MOD_SAFETY):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def start_log(command: str) -> None:
+    global RUN_LOG
+    ensure_dirs()
+    RUN_LOG = LOGS / f"{command}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+    log(f"gamesync {command} on {MACHINE} (script v{VERSION})")
+
+
+def acquire_lock() -> None:
+    """One gamesync at a time — two Game Mode presses must not race."""
+    global LOCK_HANDLE
+    if os.environ.get("GAMESYNC_LOCK_HELD") == "1":
+        return
+    ensure_dirs()
+    LOCK_HANDLE = open(BASE / "lock", "w")
+    try:
+        fcntl.flock(LOCK_HANDLE, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("gamesync: another gamesync instance is already running — "
+              "wait for it to finish", file=sys.stderr)
+        sys.exit(1)
+
+
+def ludusavi(args: list, config_dir: Path = None, timeout: int = 600):
+    cmd = ["flatpak", "run", APP]
+    if config_dir is not None:
+        cmd += ["--config", str(config_dir)]
+    cmd += args
+    log(f"run: {' '.join(cmd)}")
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def ludusavi_api(args: list, config_dir: Path = None) -> dict:
+    """Run a ludusavi --api command and parse its JSON, or die with details."""
+    proc = ludusavi(args + ["--api"], config_dir=config_dir)
+    try:
+        data = json.loads(proc.stdout)
+    except (json.JSONDecodeError, ValueError):
+        log(f"stdout: {proc.stdout[:2000]}")
+        log(f"stderr: {proc.stderr[:2000]}")
+        die(f"ludusavi {' '.join(args)} did not return JSON (rc={proc.returncode}); see {RUN_LOG}")
+    if proc.returncode != 0 and "errors" in data:
+        log(f"ludusavi errors: {data['errors']}")
+    return data
+
+
+def parse_when(when: str) -> float:
+    """Parse a ludusavi backup timestamp (ISO 8601, UTC) into epoch seconds."""
+    s = when.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def rclone(args: list, log_name: str, show_progress: bool = True) -> int:
+    log_file = LOGS / log_name
+    cmd = [RCLONE] + args + ["-v", "--log-file", str(log_file)]
+    # In Game Mode the output goes to a dialog, where the terminal progress
+    # redraws are unreadable spam — the wrapper sets GAMESYNC_GAMEMODE=1.
+    if show_progress and os.environ.get("GAMESYNC_GAMEMODE") != "1":
+        cmd.append("--progress")
+    log(f"run: {' '.join(cmd)}")
+    proc = subprocess.run(cmd)
+    return proc.returncode
+
+
+def live_files(game: str) -> dict:
+    """Map of live save file path -> bytes for a game, from a backup preview.
+
+    Excludes ignored/removed entries (change == "Removed") so junk paths
+    don't affect comparisons.
+    """
+    data = ludusavi_api(["backup", "--preview", "--no-cloud-sync", game])
+    files = data.get("games", {}).get(game, {}).get("files", {})
+    result = {}
+    for path, info in files.items():
+        if info.get("ignored") or info.get("change") == "Removed":
+            continue
+        result[path] = info.get("bytes", 0)
+    return result
+
+
+def newest_mtime(paths) -> float:
+    newest = 0.0
+    for p in paths:
+        try:
+            mtime = Path(p).stat().st_mtime
+        except OSError:
+            continue
+        newest = max(newest, mtime)
+    return newest
+
+
+def backup_info(backup_dir: Path, game: str):
+    """(newest backup epoch, backup dir Path) for a game in a backup set."""
+    data = ludusavi_api(["backups", "--path", str(backup_dir), game])
+    g = data.get("games", {}).get(game, {})
+    times = [parse_when(b["when"]) for b in g.get("backups", []) if b.get("when")]
+    path = Path(g["backupPath"]) if g.get("backupPath") else None
+    return max(times, default=0.0), path
+
+
+def backup_when(backup_dir: Path, game: str) -> float:
+    return backup_info(backup_dir, game)[0]
+
+
+def detect_prefix(paths) -> str:
+    """Extract the single Proton compatdata prefix shared by paths, or ''."""
+    prefixes = set()
+    for p in paths:
+        m = PREFIX_RE.match(str(p))
+        if m:
+            prefixes.add(m.group("prefix"))
+    if len(prefixes) > 1:
+        die(f"multiple Proton prefixes in one game's files: {sorted(prefixes)}")
+    return prefixes.pop() if prefixes else ""
+
+
+def detect_home(paths) -> str:
+    """Extract the home directory (/home/x or /var/home/x) from save paths."""
+    homes = set()
+    for p in paths:
+        m = re.match(r"^(/var/home/[^/]+|/home/[^/]+)/", str(p))
+        if m:
+            homes.add(m.group(1))
+    return sorted(homes)[0] if homes else ""
+
+
+def prefix_busy(prefix: str):
+    """PID of a process using this Proton prefix (game running), or None.
+
+    Proton/Wine processes carry STEAM_COMPAT_DATA_PATH=<prefix> in their
+    environment. Only environ is checked (cmdline would false-positive on
+    shells whose command text merely mentions the path).
+    """
+    needle = prefix.encode()
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if needle in (proc / "environ").read_bytes():
+                return int(proc.name)
+        except OSError:
+            continue
+    return None
+
+
+def _hash_file(path, algo) -> str:
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha1_file(path) -> str:
+    return _hash_file(path, "sha1")
+
+
+def sha256_file(path) -> str:
+    return _hash_file(path, "sha256")
+
+
+def path_key(path: str, home: str) -> str:
+    """Machine-independent identity for a save file path, so content can be
+    compared across different Proton prefixes and home directories."""
+    if "/pfx/" in path:
+        return "pfx/" + path.split("/pfx/", 1)[1]
+    if home and path.startswith(home + "/"):
+        return "~/" + path[len(home) + 1:]
+    return path
+
+
+def fingerprint(key_hashes: dict) -> str:
+    """Deterministic fingerprint of a {path_key: sha1} save-content set."""
+    h = hashlib.sha256()
+    for key in sorted(key_hashes):
+        h.update(f"{key}\0{key_hashes[key]}\n".encode())
+    return h.hexdigest()
+
+
+def cache_file_map(backup_dir: Path) -> dict:
+    """Original absolute path -> cached file, for a simple-format ludusavi
+    backup directory (drive-0 == filesystem root)."""
+    result = {}
+    for drive in sorted(backup_dir.glob("drive-*")):
+        for f in drive.rglob("*"):
+            if f.is_file():
+                result["/" + str(f.relative_to(drive))] = f
+    return result
+
+
+def fetch_ancestors() -> dict:
+    try:
+        proc = subprocess.run(
+            [RCLONE, "cat", f"{REMOTE}/state/ancestors.json"],
+            capture_output=True, text=True, timeout=120,
+        )
+        return json.loads(proc.stdout) if proc.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+def save_ancestors(ancestors: dict) -> None:
+    p = TMP / "ancestors.json"
+    p.write_text(json.dumps(ancestors, indent=2))
+    # --ignore-times: Mega has no modtimes; same-size uploads are skipped.
+    proc = subprocess.run(
+        [RCLONE, "copyto", "--ignore-times", str(p),
+         f"{REMOTE}/state/ancestors.json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        out(f"⚠ could not upload ancestors.json: {proc.stderr.strip()[:120]}")
+
+
+def set_ancestor(ancestors: dict, game: str, fp: str) -> bool:
+    if ancestors.get(game, {}).get("fingerprint") == fp:
+        return False
+    ancestors[game] = {
+        "fingerprint": fp,
+        "updated_by": MACHINE,
+        "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    return True
+
+
+def apply_redirects(path: str, redirects: list) -> str:
+    for source, target in redirects:
+        if path == source or path.startswith(source + "/"):
+            return target + path[len(source):]
+    return path
+
+
+def fmt_time(epoch: float) -> str:
+    if not epoch:
+        return "never"
+    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def fmt_bytes(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+
+
+def save_games_list(games: list) -> None:
+    GAMES_FILE.write_text(
+        "# GameSync shared game list — one Ludusavi game name per line.\n"
+        "# Manage with 'gamesync games add/remove <name>' (synced via remote).\n"
+        + "".join(g + "\n" for g in games)
+    )
+    proc = subprocess.run(
+        [RCLONE, "copyto", "--ignore-times", str(GAMES_FILE),
+         f"{REMOTE}/games.list"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        out(f"⚠ could not upload games list: {proc.stderr.strip()[:120]}")
+
+
+def load_games(refresh: bool = True) -> list:
+    """The shared game list; remote copy wins, local copy works offline."""
+    ensure_dirs()
+    if refresh:
+        subprocess.run(
+            [RCLONE, "copyto", "--ignore-times",
+             f"{REMOTE}/games.list", str(GAMES_FILE)],
+            capture_output=True, timeout=120,
+        )
+    if GAMES_FILE.exists():
+        games = [ln.strip() for ln in GAMES_FILE.read_text().splitlines()
+                 if ln.strip() and not ln.strip().startswith("#")]
+        if games:
+            return games
+    save_games_list(DEFAULT_GAMES)
+    return list(DEFAULT_GAMES)
+
+
+# ---------------------------------------------------------------- mod sync
+
+
+def mod_slug(name: str) -> str:
+    """Stable remote directory name for a modded game."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.").lower()
+    return slug or "game"
+
+
+def _detect_sts2_mod_root() -> Path | None:
+    """Find the STS2 mods folder without assuming identical device paths."""
+    candidates = []
+    manager_path = HOME / ".config/sts2-mod-manager/game_path.txt"
+    if manager_path.is_file():
+        try:
+            candidates.append(Path(manager_path.read_text().strip()) / "mods")
+        except OSError:
+            pass
+    candidates += [
+        HOME / ".local/share/Steam/steamapps/common/Slay the Spire 2/mods",
+        HOME / ".steam/steam/steamapps/common/Slay the Spire 2/mods",
+    ]
+    for path in candidates:
+        if path.is_dir() and (path.parent / "SlayTheSpire2.pck").is_file():
+            return path.resolve()
+    # Standalone/non-Steam installs vary between the desktop and Deck.
+    for base in (HOME / "Downloads", HOME / "Games"):
+        if not base.is_dir():
+            continue
+        try:
+            for pck in base.rglob("SlayTheSpire2.pck"):
+                mods = pck.parent / "mods"
+                if mods.is_dir():
+                    return mods.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def save_mod_roots(config: dict) -> None:
+    ensure_dirs()
+    MOD_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    MOD_CONFIG.write_text(json.dumps(config, indent=2) + "\n")
+
+
+def load_mod_roots() -> dict:
+    """Local per-device roots. Paths are deliberately not cloud-synced."""
+    ensure_dirs()
+    config = {}
+    if MOD_CONFIG.is_file():
+        try:
+            raw = json.loads(MOD_CONFIG.read_text())
+            if isinstance(raw, dict):
+                config = raw
+        except (OSError, ValueError):
+            out(f"⚠ invalid mod configuration: {MOD_CONFIG}")
+    if "Slay the Spire 2" not in config:
+        detected = _detect_sts2_mod_root()
+        if detected:
+            config["Slay the Spire 2"] = {
+                "path": str(detected),
+                "process_match": "SlayTheSpire2.exe",
+            }
+            save_mod_roots(config)
+    return config
+
+
+def mod_root_busy(entry: dict):
+    """PID if the configured game appears to be running, otherwise None."""
+    token = entry.get("process_match", "").encode()
+    if not token:
+        return None
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    for proc in proc_root.iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            cmdline = (proc / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if token.lower() in cmdline.lower():
+            return int(proc.name)
+    return None
+
+
+def mod_file_map(root: Path) -> dict:
+    """Relative POSIX path -> metadata for regular files under a mod root."""
+    result = {}
+    if not root.is_dir():
+        return result
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symlink is not allowed in mod roots: {path}")
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        result[rel] = {
+            "sha256": sha256_file(path),
+            "size": path.stat().st_size,
+        }
+    return result
+
+
+def mod_fingerprint(files: dict) -> str:
+    return fingerprint({p: info["sha256"] for p, info in files.items()})
+
+
+def create_mod_bundle(name: str, root: Path) -> tuple[Path, dict]:
+    """Create a verified local snapshot and return (archive, manifest)."""
+    slug = mod_slug(name)
+    dest = MOD_BACKUPS / slug
+    dest.mkdir(parents=True, exist_ok=True)
+    files = mod_file_map(root)
+    fp = mod_fingerprint(files)
+    archive = dest / f"{fp}.tar.gz"
+    if not archive.is_file():
+        tmp_archive = dest / f".{fp}.{os.getpid()}.tmp"
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            for rel in sorted(files):
+                tar.add(root / rel, arcname=rel, recursive=False)
+        tmp_archive.replace(archive)
+    manifest = {
+        "schema": 1,
+        "game": name,
+        "slug": slug,
+        "machine": MACHINE,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "fingerprint": fp,
+        "archive": f"objects/{fp}.tar.gz",
+        "archive_sha256": sha256_file(archive),
+        "files": files,
+    }
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return archive, manifest
+
+
+def fetch_mod_ancestors() -> dict:
+    try:
+        proc = subprocess.run(
+            [RCLONE, "cat", f"{REMOTE}/state/mod-ancestors.json"],
+            capture_output=True, text=True, timeout=120,
+        )
+        return json.loads(proc.stdout) if proc.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+def save_mod_ancestors(ancestors: dict) -> None:
+    path = TMP / "mod-ancestors.json"
+    path.write_text(json.dumps(ancestors, indent=2) + "\n")
+    proc = subprocess.run(
+        [RCLONE, "copyto", "--ignore-times", str(path),
+         f"{REMOTE}/state/mod-ancestors.json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        out(f"⚠ could not upload mod-ancestors.json: "
+            f"{proc.stderr.strip()[:120]}")
+
+
+def set_mod_ancestor(ancestors: dict, name: str, fp: str) -> bool:
+    if ancestors.get(name, {}).get("fingerprint") == fp:
+        return False
+    ancestors[name] = {
+        "fingerprint": fp,
+        "updated_by": MACHINE,
+        "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    return True
+
+
+def remote_mod_manifest(machine: str, name: str) -> dict | None:
+    remote = f"{REMOTE}/{machine}/mods/{mod_slug(name)}/manifest.json"
+    try:
+        proc = subprocess.run(
+            [RCLONE, "cat", remote], capture_output=True, text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if (data.get("schema") != 1 or data.get("game") != name or
+            data.get("slug") != mod_slug(name)):
+        return None
+    files = data.get("files")
+    if not isinstance(files, dict) or mod_fingerprint(files) != data.get("fingerprint"):
+        return None
+    archive = data.get("archive", "")
+    if not re.fullmatch(r"objects/[0-9a-f]{64}\.tar\.gz", archive):
+        return None
+    return data
+
+
+def mod_safety_backup(name: str, root: Path) -> Path | None:
+    if not root.exists():
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = MOD_SAFETY / f"{mod_slug(name)}-{stamp}.tar.gz"
+    with tarfile.open(dest, "w:gz") as tar:
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                tar.add(path, arcname=path.relative_to(root).as_posix(),
+                        recursive=False)
+    for stale in sorted(MOD_SAFETY.glob(f"{mod_slug(name)}-*.tar.gz"))[:-10]:
+        stale.unlink(missing_ok=True)
+    return dest
+
+
+def extract_mod_bundle(archive: Path, manifest: dict, stage: Path) -> None:
+    """Extract only regular files/directories and verify every output hash."""
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    expected = manifest["files"]
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            pure = Path(member.name)
+            if (pure.is_absolute() or ".." in pure.parts or
+                    not (member.isfile() or member.isdir())):
+                raise ValueError(f"unsafe archive member: {member.name}")
+        tar.extractall(stage, members=members, filter="data")
+    actual = mod_file_map(stage)
+    if actual != expected:
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        changed = sorted(p for p in set(actual) & set(expected)
+                         if actual[p] != expected[p])
+        raise ValueError(
+            f"bundle verification failed (missing={missing[:3]}, "
+            f"extra={extra[:3]}, changed={changed[:3]})")
+
+
+def remote_mod_inbox(name: str) -> tuple[str, list[dict]]:
+    """Return the per-game cloud install queue and its pending zip files."""
+    remote = f"{REMOTE}/mod-inbox/{mod_slug(name)}"
+    # MEGA permits duplicate names; keep only the newest node before listing.
+    subprocess.run(
+        [RCLONE, "dedupe", "--dedupe-mode", "newest", remote],
+        capture_output=True, text=True, timeout=120,
+    )
+    proc = subprocess.run(
+        [RCLONE, "lsjson", remote], capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        return remote, []
+    try:
+        entries = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise ValueError(f"invalid mod inbox listing for {name}: {exc}")
+    pending = [
+        item for item in entries
+        if (isinstance(item, dict) and not item.get("IsDir") and
+            Path(str(item.get("Name", ""))).suffix.lower() == ".zip")
+    ]
+    return remote, sorted(pending, key=lambda item: item["Name"])
+
+
+def validate_sts2_inbox_zip(archive: Path, extract_to: Path) -> tuple[str, Path]:
+    """Validate a normalized StS2 package and extract its single mod folder."""
+    with zipfile.ZipFile(archive) as zf:
+        members = []
+        seen = set()
+        for info in zf.infolist():
+            if not info.filename or info.filename.startswith("__MACOSX/"):
+                continue
+            pure = Path(info.filename)
+            unix_type = (info.external_attr >> 16) & 0o170000
+            if (pure.is_absolute() or ".." in pure.parts or
+                    unix_type == 0o120000):
+                raise ValueError(f"unsafe zip member: {info.filename}")
+            if info.filename in seen:
+                raise ValueError(f"duplicate zip member: {info.filename}")
+            seen.add(info.filename)
+            members.append(info)
+        files = [item for item in members if not item.is_dir()]
+        tops = {Path(item.filename).parts[0] for item in files}
+        if len(tops) != 1:
+            raise ValueError("StS2 package must contain exactly one top-level mod folder")
+        mod_id = next(iter(tops))
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", mod_id):
+            raise ValueError(f"unsafe StS2 mod id: {mod_id!r}")
+        by_lower = {item.filename.lower(): item for item in files}
+        manifest_key = f"{mod_id}/{mod_id}.json".lower()
+        manifest_info = by_lower.get(manifest_key)
+        if manifest_info is None:
+            raise ValueError(f"missing {mod_id}/{mod_id}.json manifest")
+        try:
+            manifest = json.loads(zf.read(manifest_info).decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise ValueError(f"invalid StS2 manifest: {exc}")
+        if not isinstance(manifest, dict) or manifest.get("id") != mod_id:
+            raise ValueError("StS2 manifest id does not match its folder")
+        dll_key = f"{mod_id}/{mod_id}.dll".lower()
+        pck_key = f"{mod_id}/{mod_id}.pck".lower()
+        if manifest.get("has_dll") and dll_key not in by_lower:
+            raise ValueError(f"manifest requires {mod_id}.dll but it is missing")
+        if manifest.get("has_pck") and pck_key not in by_lower:
+            raise ValueError(f"manifest requires {mod_id}.pck but it is missing")
+        if dll_key not in by_lower and pck_key not in by_lower:
+            raise ValueError("StS2 package has neither a DLL nor PCK payload")
+        zf.extractall(extract_to, members=members)
+    return mod_id, extract_to / mod_id
+
+
+def install_mod_inbox(name: str, root: Path) -> tuple[str, list[str]]:
+    """Atomically merge queued StS2 packages into the configured mod root."""
+    if name != "Slay the Spire 2":
+        return "", []
+    remote, pending = remote_mod_inbox(name)
+    if not pending:
+        return remote, []
+    out(f"  cloud install queue: {len(pending)} package(s)")
+    work = root.parent / f".gamesync-inbox-{mod_slug(name)}-{os.getpid()}"
+    stage_root = work / "mods"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    try:
+        # Reject symlinks before copytree could follow anything outside root.
+        mod_file_map(root)
+        shutil.copytree(root, stage_root)
+        handled = []
+        for index, item in enumerate(pending):
+            remote_name = str(item.get("Name", ""))
+            if Path(remote_name).name != remote_name:
+                raise ValueError(f"unsafe inbox filename: {remote_name!r}")
+            size = int(item.get("Size", 0))
+            if size <= 0 or size > 1024 ** 3:
+                raise ValueError(f"refusing implausible inbox size for {remote_name}")
+            cached = MOD_INBOX_CACHE / mod_slug(name) / remote_name
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [RCLONE, "copyto", "--ignore-times",
+                 f"{remote}/{remote_name}", str(cached)],
+                capture_output=True, text=True, timeout=600,
+            )
+            if proc.returncode != 0 or not cached.is_file():
+                raise ValueError(
+                    f"download failed for {remote_name}: {proc.stderr.strip()[:120]}")
+            extracted = work / f"package-{index}"
+            extracted.mkdir()
+            mod_id, source = validate_sts2_inbox_zip(cached, extracted)
+            target = stage_root / mod_id
+            if target.is_symlink():
+                raise ValueError(f"refusing to replace symlinked mod: {mod_id}")
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+            source.rename(target)
+            handled.append(remote_name)
+            out(f"    + {mod_id} ({remote_name})")
+        expected = mod_file_map(stage_root)
+        safety = mod_safety_backup(name, root)
+        if safety:
+            out(f"  pre-install safety backup: {safety}")
+        old = root.parent / f".gamesync-inbox-old-{mod_slug(name)}-{os.getpid()}"
+        shutil.rmtree(old, ignore_errors=True)
+        try:
+            root.rename(old)
+            stage_root.rename(root)
+            if mod_file_map(root) != expected:
+                raise ValueError("post-install inventory verification failed")
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            if old.exists():
+                old.rename(root)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+        out(f"  ✓ installed {len(handled)} queued package(s); publishing snapshot")
+        return remote, handled
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def finish_mod_inbox(remote: str, names: list[str]) -> None:
+    """Move packages to added/ only after the new mod snapshot is published."""
+    for name in names:
+        proc = subprocess.run(
+            [RCLONE, "moveto", "--ignore-times", f"{remote}/{name}",
+             f"{remote}/added/{name}"],
+            capture_output=True, text=True, timeout=300,
+        )
+        if proc.returncode != 0:
+            out(f"  ⚠ snapshot published, but could not archive inbox item "
+                f"{name}: {proc.stderr.strip()[:120]}")
+    if names:
+        subprocess.run(
+            [RCLONE, "dedupe", "--dedupe-mode", "newest", f"{remote}/added"],
+            capture_output=True, text=True, timeout=120,
+        )
+
+
+def push_mod_root(name: str, entry: dict,
+                  process_inbox: bool = True) -> str:
+    """Publish one configured mod root. Returns pushed, skipped, or failed."""
+    out(f"\n:: {name}")
+    root = Path(entry.get("path", "")).expanduser()
+    if not root.is_dir():
+        out(f"  – mod root not found: {root}")
+        return "skipped"
+    pid = mod_root_busy(entry)
+    if pid:
+        out(f"  ✗ game appears to be running (pid {pid})")
+        return "failed"
+    inbox_remote, inbox_items = "", []
+    try:
+        if process_inbox:
+            inbox_remote, inbox_items = install_mod_inbox(name, root)
+        archive, manifest = create_mod_bundle(name, root)
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
+        out(f"  ✗ could not package mods: {exc}")
+        return "failed"
+    total = sum(i["size"] for i in manifest["files"].values())
+    out(f"  local: {len(manifest['files'])} files, {fmt_bytes(total)}")
+    base = f"{REMOTE}/{MACHINE}/mods/{manifest['slug']}"
+    obj = f"{base}/{manifest['archive']}"
+    # Immutable content object first; publish the small manifest last.
+    rc = rclone(["copyto", str(archive), obj], "mods-push-rclone.log")
+    if rc != 0:
+        out(f"  ✗ archive upload failed (rc={rc})")
+        return "failed"
+    manifest_path = MOD_BACKUPS / manifest["slug"] / "manifest.json"
+    rc = rclone(["copyto", "--ignore-times", str(manifest_path),
+                 f"{base}/manifest.json"], "mods-push-rclone.log",
+                show_progress=False)
+    if rc != 0:
+        out(f"  ✗ manifest upload failed (rc={rc}); previous remote "
+            "version remains active")
+        return "failed"
+    out(f"  ✓ uploaded fingerprint {manifest['fingerprint'][:12]}")
+    finish_mod_inbox(inbox_remote, inbox_items)
+    return "pushed"
+
+
+def cmd_mods_push() -> None:
+    start_log("mods-push")
+    config = load_mod_roots()
+    if not config:
+        die("no mod roots configured; use: gamesync mods add <game> <path>")
+    pushed, skipped, failed = [], [], []
+    for name, entry in config.items():
+        result = push_mod_root(name, entry)
+        {"pushed": pushed, "skipped": skipped, "failed": failed}[result].append(name)
+    out(f"\n:: Mod push summary — uploaded: {len(pushed)}, "
+        f"skipped: {len(skipped)}, failed: {len(failed)}")
+    report_state("mods-push", {
+        "pushed": pushed, "skipped": skipped, "failed": failed,
+    })
+    if failed:
+        notify(f"Mod push failed: {', '.join(failed)}", urgent=True)
+        sys.exit(1)
+    notify(f"Mod push complete: {', '.join(pushed) or 'nothing'}")
+
+
+def cmd_mods_remove_item(name: str, item: str) -> None:
+    """Remove one top-level folder-mod item and publish, rolling back on error."""
+    start_log("mods-remove-item")
+    if not item or Path(item).name != item or item in (".", ".."):
+        die("mod item must be one top-level file or directory name")
+    config = load_mod_roots()
+    entry = config.get(name)
+    if not entry:
+        die(f"unknown mod root: {name}")
+    root = Path(entry.get("path", "")).expanduser()
+    target = root / item
+    if not target.exists() or target.is_symlink():
+        die(f"mod item not found or unsafe: {target}")
+    pid = mod_root_busy(entry)
+    if pid:
+        die(f"game appears to be running (pid {pid}); close it first")
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_item = re.sub(r"[^A-Za-z0-9._-]+", "-", item).strip("-") or "item"
+    MOD_SAFETY.mkdir(parents=True, exist_ok=True)
+    safety = MOD_SAFETY / f"{mod_slug(name)}-remove-{safe_item}-{stamp}.tar.gz"
+    quarantine = root.parent / f".gamesync-remove-{mod_slug(name)}-{os.getpid()}"
+    shutil.rmtree(quarantine, ignore_errors=True)
+    try:
+        with tarfile.open(safety, "w:gz") as tar:
+            tar.add(target, arcname=item, recursive=True)
+        target.rename(quarantine)
+        out(f"Safety backup: {safety}")
+        result = push_mod_root(name, entry, process_inbox=False)
+        if result != "pushed":
+            raise RuntimeError(f"publication returned {result}")
+    except Exception as exc:
+        if quarantine.exists() and not target.exists():
+            quarantine.rename(target)
+        out(f"✗ removal was not published; local item restored: {exc}")
+        sys.exit(1)
+    shutil.rmtree(quarantine, ignore_errors=True)
+    report_state("mods-remove-item", {
+        "game": name, "removed_item": item, "safety_backup": str(safety),
+    })
+    out(f"✓ Removed '{item}' from '{name}' and published the verified snapshot")
+
+
+def cmd_mods_pull(dry_run: bool = False, force: bool = False) -> None:
+    start_log("mods-pull")
+    config = load_mod_roots()
+    if not config:
+        die("no mod roots configured; use: gamesync mods add <game> <path>")
+    ancestors = fetch_mod_ancestors()
+    dirty = False
+    restored, skipped, blocked, failed = [], [], [], []
+    for name, entry in config.items():
+        out(f"\n:: {name}")
+        root = Path(entry.get("path", "")).expanduser()
+        peer = remote_mod_manifest(PEER, name)
+        if peer is None:
+            out(f"  – no valid {PEER} mod snapshot")
+            skipped.append(name)
+            continue
+        pid = mod_root_busy(entry)
+        if pid:
+            out(f"  ✗ game appears to be running (pid {pid})")
+            failed.append(name)
+            continue
+        try:
+            local_files = mod_file_map(root)
+        except (OSError, ValueError) as exc:
+            out(f"  ✗ cannot inventory local mods: {exc}")
+            failed.append(name)
+            continue
+        local_fp = mod_fingerprint(local_files)
+        peer_fp = peer["fingerprint"]
+        ancestor = ancestors.get(name, {}).get("fingerprint")
+        out(f"  local fingerprint: {local_fp[:12]} ({len(local_files)} files)")
+        out(f"  peer fingerprint:  {peer_fp[:12]} ({len(peer['files'])} files)")
+        if peer_fp == local_fp:
+            out("  ✓ already in sync")
+            dirty |= set_mod_ancestor(ancestors, name, peer_fp)
+            skipped.append(name)
+            continue
+        if force:
+            out("  --force: taking peer mods regardless of sync state")
+        elif not local_files:
+            out("  local mod root is empty — safe to restore")
+        elif ancestor is None:
+            out("  ⚠ no mod sync history and both sides have content")
+            out("    Peer wins: gamesync mods pull --force")
+            out("    Local wins: gamesync mods push")
+            blocked.append(name)
+            continue
+        elif peer_fp == ancestor:
+            out("  – local mods changed; push from this machine")
+            skipped.append(name)
+            continue
+        elif local_fp != ancestor:
+            out("  ⚠ CONFLICT: both machines changed their mods")
+            out("    Peer wins: gamesync mods pull --force")
+            out("    Local wins: gamesync mods push")
+            blocked.append(name)
+            continue
+        else:
+            out("  peer mods changed, local unchanged — safe to restore")
+
+        slug = peer["slug"]
+        cache_dir = MOD_CACHE / slug
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        archive = cache_dir / f"{peer_fp}.tar.gz"
+        remote_archive = f"{REMOTE}/{PEER}/mods/{slug}/{peer['archive']}"
+        expected_archive_hash = peer.get("archive_sha256")
+        if (archive.is_file() and expected_archive_hash and
+                sha256_file(archive) == expected_archive_hash):
+            rc = 0
+            out("  ✓ verified cached immutable archive")
+        else:
+            archive.unlink(missing_ok=True)
+            rc = rclone(["copyto", "--ignore-times", remote_archive,
+                         str(archive)], "mods-pull-rclone.log")
+        if rc != 0 or not archive.is_file():
+            out(f"  ✗ download failed (rc={rc})")
+            failed.append(name)
+            continue
+        if sha256_file(archive) != expected_archive_hash:
+            out("  ✗ archive SHA-256 mismatch; refusing to extract")
+            failed.append(name)
+            continue
+        stage = root.parent / f".modsync-stage-{slug}-{os.getpid()}"
+        try:
+            extract_mod_bundle(archive, peer, stage)
+        except (OSError, ValueError, tarfile.TarError) as exc:
+            shutil.rmtree(stage, ignore_errors=True)
+            out(f"  ✗ downloaded bundle failed verification: {exc}")
+            failed.append(name)
+            continue
+        total = sum(i["size"] for i in peer["files"].values())
+        out(f"  verified {len(peer['files'])} files ({fmt_bytes(total)})")
+        if dry_run:
+            shutil.rmtree(stage, ignore_errors=True)
+            out("  [dry-run] stopping before replacement")
+            skipped.append(name)
+            continue
+
+        safety = mod_safety_backup(name, root)
+        if safety:
+            out(f"  safety backup: {safety}")
+        old = root.parent / f".modsync-old-{slug}-{os.getpid()}"
+        shutil.rmtree(old, ignore_errors=True)
+        try:
+            if root.exists():
+                root.rename(old)
+            stage.rename(root)
+            if mod_file_map(root) != peer["files"]:
+                raise ValueError("post-restore file verification failed")
+        except Exception as exc:
+            shutil.rmtree(root, ignore_errors=True)
+            if old.exists():
+                old.rename(root)
+            shutil.rmtree(stage, ignore_errors=True)
+            out(f"  ✗ replacement failed; original restored: {exc}")
+            failed.append(name)
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+        out("  ✓ restored and verified")
+        dirty |= set_mod_ancestor(ancestors, name, peer_fp)
+        restored.append(name)
+    if dirty and not dry_run:
+        save_mod_ancestors(ancestors)
+    out(f"\n:: Mod pull summary — restored: {len(restored)}, "
+        f"skipped: {len(skipped)}, action required: {len(blocked)}, "
+        f"failed: {len(failed)}")
+    report_state("mods-pull", {
+        "restored": restored, "skipped": skipped,
+        "action_required": blocked, "failed": failed,
+        "dry_run": dry_run, "force": force,
+    })
+    if failed:
+        notify(f"Mod pull failed: {', '.join(failed)}", urgent=True)
+        sys.exit(1)
+    if blocked:
+        notify(f"Mod pull needs a decision: {', '.join(blocked)}", urgent=True)
+        sys.exit(ACTION_REQUIRED)
+    notify(f"Mod pull complete: {', '.join(restored) or 'nothing'}")
+
+
+def cmd_mods_status() -> None:
+    start_log("mods-status")
+    config = load_mod_roots()
+    out(f"Mod Sync status — machine: {MACHINE}, peer: {PEER}")
+    out(f"Config: {MOD_CONFIG}")
+    if not config:
+        out("No mod roots configured.")
+        report_state("mods-status", {"result": "no mod roots"})
+        return
+    ancestors = fetch_mod_ancestors()
+    for name, entry in config.items():
+        root = Path(entry.get("path", "")).expanduser()
+        out(f"\n:: {name}")
+        out(f"  local root: {root}")
+        try:
+            files = mod_file_map(root)
+            local_fp = mod_fingerprint(files)
+            out(f"  local: {len(files)} files, {local_fp[:12]}")
+        except (OSError, ValueError) as exc:
+            out(f"  local: ERROR — {exc}")
+            continue
+        for machine in (MACHINE, PEER):
+            manifest = remote_mod_manifest(machine, name)
+            if manifest:
+                out(f"  {machine}: {len(manifest['files'])} files, "
+                    f"{manifest['fingerprint'][:12]} at "
+                    f"{manifest.get('created_utc', '?')}")
+            else:
+                out(f"  {machine}: no valid remote snapshot")
+        ancestor = ancestors.get(name, {}).get("fingerprint")
+        out(f"  common ancestor: {ancestor[:12] if ancestor else 'none'}")
+    report_state("mods-status", {"result": "ok"})
+
+
+def install_modsync_shortcut() -> None:
+    """Install a per-user desktop/app-menu button using this device's HOME."""
+    target = HOME / ".local/bin/modsync-ui"
+    desktop = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Mod Sync\n"
+        "Comment=Safely synchronize game mods through MEGA\n"
+        "Icon=folder-sync\n"
+        f"TryExec={target}\n"
+        f"Exec={target}\n"
+        "Terminal=false\n"
+        "Categories=Game;\n"
+        "StartupNotify=true\n"
+    )
+    # App menu only: the day-to-day button is Sync Mods (one-click,
+    # bidirectional); this chooser is for the rare force-pull conflict.
+    # A Desktop copy confused things next to Sync Mods — do not recreate
+    # it, and clean up one left by v8-v10.
+    destinations = [HOME / ".local/share/applications/mod-sync.desktop"]
+    stale = HOME / "Desktop" / "Mod Sync.desktop"
+    if stale.exists():
+        stale.unlink()
+        out(f"  ✓ removed Desktop copy (app menu keeps Mod Sync)")
+    for path in destinations:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(desktop)
+        path.chmod(0o755)
+        out(f"  ✓ {path}")
+
+
+def install_syncmods_shortcut() -> None:
+    """Sync Mods (one-click bidirectional) is the daily-driver button:
+    install it to the app menu AND the Desktop with this device's HOME."""
+    target = HOME / ".local/bin/sync-mods-desktop"
+    desktop = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Sync Mods\n"
+        "Comment=Sync game mods both ways (modsync + gamesync mods pull/push)\n"
+        "Icon=folder-download\n"
+        f"TryExec={target}\n"
+        f"Exec={target}\n"
+        "Terminal=false\n"
+        "Categories=Game;Utility;\n"
+    )
+    destinations = [HOME / ".local/share/applications/sync-mods.desktop"]
+    desktop_dir = HOME / "Desktop"
+    if desktop_dir.is_dir():
+        destinations.append(desktop_dir / "sync-mods.desktop")
+    for path in destinations:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(desktop)
+        path.chmod(0o755)
+        out(f"  ✓ {path}")
+
+
+def cmd_mods(argv: list) -> None:
+    action = argv[0] if argv else "status"
+    rest = argv[1:]
+    if action == "push":
+        cmd_mods_push()
+    elif action == "pull":
+        cmd_mods_pull(dry_run="--dry-run" in rest, force="--force" in rest)
+    elif action == "status":
+        cmd_mods_status()
+    elif action in ("list", "games"):
+        start_log("mods-list")
+        config = load_mod_roots()
+        out(f"Mod roots ({MOD_CONFIG}):")
+        for name, entry in config.items():
+            root = Path(entry.get("path", "")).expanduser()
+            out(f"  {'✓' if root.is_dir() else '?'} {name}: {root}")
+        out("Manage with: gamesync mods add <game> <path> | remove <game>")
+    elif action == "add" and len(rest) >= 2:
+        start_log("mods-add")
+        name = rest[0]
+        root = Path(" ".join(rest[1:])).expanduser().resolve()
+        if not root.is_dir():
+            die(f"mod root is not a directory: {root}")
+        config = load_mod_roots()
+        config[name] = {"path": str(root), "process_match": ""}
+        save_mod_roots(config)
+        out(f"✓ Added mod root '{name}': {root}")
+    elif action == "remove" and rest:
+        start_log("mods-remove")
+        name = " ".join(rest)
+        config = load_mod_roots()
+        if name not in config:
+            die(f"unknown mod root: {name}")
+        del config[name]
+        save_mod_roots(config)
+        out(f"✓ Removed mod root '{name}' (remote snapshots kept)")
+    elif action == "remove-item" and len(rest) >= 2:
+        cmd_mods_remove_item(rest[0], " ".join(rest[1:]))
+    elif action == "install-button":
+        start_log("mods-install-button")
+        install_modsync_shortcut()
+        out("✓ Mod Sync button installed")
+    else:
+        out("usage: gamesync mods {push|pull [--dry-run] [--force]|status|"
+            "list|add <game> <path>|remove <game>|"
+            "remove-item <game> <item>|install-button}")
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_push() -> None:
+    start_log("push")
+    games = load_games()
+    out(f":: Backing up and uploading game saves ({', '.join(games)})")
+    pushed, skipped, failed = [], [], []
+    for game in games:
+        out(f"\n:: {game}")
+        live = live_files(game)
+        if not live:
+            out("  – not recognised by Ludusavi on this machine, skipped")
+            skipped.append(game)
+            continue
+
+        prefix = detect_prefix(live.keys())
+        if prefix:
+            pid = prefix_busy(prefix)
+            if pid:
+                out(f"  ✗ game appears to be running (pid {pid}, prefix "
+                    f"{prefix}) — close it and push again")
+                failed.append(game)
+                continue
+
+        data = ludusavi_api(
+            ["backup", "--path", str(BACKUPS), "--force", "--no-cloud-sync",
+             game]
+        )
+        gres = data.get("games", {}).get(game)
+        bad = {p: i for p, i in (gres or {}).get("files", {}).items()
+               if i.get("failed")}
+        if gres is None or bad:
+            for p in list(bad)[:5]:
+                out(f"    failed: {p}")
+            out("  ✗ local backup FAILED — not uploading (remote keeps the "
+                "previous good backup)")
+            failed.append(game)
+            continue
+        size = sum(i.get("bytes", 0) for i in gres.get("files", {}).values())
+        out(f"  ✓ local backup: {fmt_bytes(size)}")
+
+        _, game_dir = backup_info(BACKUPS, game)
+        if game_dir is None or not game_dir.exists():
+            out("  ✗ cannot locate the backup directory just written")
+            failed.append(game)
+            continue
+        dest = f"{REMOTE}/{MACHINE}/saves/{game_dir.name}"
+        # MEGA exposes neither usable modtimes nor hashes. Without
+        # --ignore-times, a changed save with the same byte size is skipped.
+        rc = rclone(["sync", "--ignore-times", str(game_dir), dest],
+                    "push-rclone.log")
+        if rc != 0:
+            out(f"  ✗ upload failed (rc={rc}); see {LOGS / 'push-rclone.log'}")
+            failed.append(game)
+            continue
+        out(f"  ✓ uploaded to {dest}")
+        pushed.append(game)
+
+    snapshot = None
+    if pushed:
+        snapshot = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        dest = f"{REMOTE}/snapshots/{MACHINE}/{snapshot}"
+        out(f":: Archiving snapshot {snapshot}")
+        rc = rclone(["copy", f"{REMOTE}/{MACHINE}/saves", dest],
+                    "snapshot-rclone.log", show_progress=False)
+        if rc != 0:
+            out(f"  ⚠ snapshot archive failed (rc={rc}) — push itself is "
+                "fine, but no history point was recorded")
+            snapshot = None
+        else:
+            out(f"  ✓ snapshot archived")
+            prune_snapshots()
+
+    out(f"\n:: Push summary — uploaded: {len(pushed)}, "
+        f"skipped: {len(skipped)}, failed: {len(failed)}")
+    report_state("push", {"pushed": pushed, "failed": failed,
+                          "snapshot": snapshot})
+    if failed:
+        notify(f"Push finished with failures: {', '.join(failed)}",
+               urgent=True)
+        sys.exit(1)
+    notify(f"Push complete: {', '.join(pushed) or 'nothing to push'}")
+
+
+def list_snapshots(machine: str) -> list:
+    proc = subprocess.run(
+        [RCLONE, "lsf", "--dirs-only", f"{REMOTE}/snapshots/{machine}/"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        return []
+    return sorted(ln.strip().rstrip("/") for ln in proc.stdout.splitlines()
+                  if ln.strip())
+
+
+def prune_snapshots(keep: int = 10) -> None:
+    for old in list_snapshots(MACHINE)[:-keep]:
+        subprocess.run(
+            [RCLONE, "purge", f"{REMOTE}/snapshots/{MACHINE}/{old}"],
+            capture_output=True, timeout=300,
+        )
+        log(f"pruned old snapshot {old}")
+
+
+def cmd_snapshots() -> None:
+    start_log("snapshots")
+    out("Remote snapshots (newest last; each is a full backup set at push "
+        "time)")
+    for machine in (MACHINE, PEER):
+        snaps = list_snapshots(machine)
+        out(f"\n:: {machine} — {len(snaps)} snapshot(s)")
+        for s in snaps:
+            out(f"  {s}")
+    out("\nTo recover a snapshot into the live set (then pull as usual):")
+    out(f"  rclone sync {REMOTE}/snapshots/<machine>/<id> "
+        f"{REMOTE}/<machine>/saves")
+
+
+def make_redirect_config(redirects: list) -> Path:
+    """Copy the real ludusavi config into a temp dir the flatpak can see,
+    with restore redirects inserted. Returns the temp config directory."""
+    tmp_dir = TMP / f"pull-{os.getpid()}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("config.yaml", "manifest.yaml", "cache.yaml"):
+        src = LUDUSAVI_CFG_DIR / name
+        if src.exists():
+            shutil.copy2(src, tmp_dir / name)
+    if not redirects:
+        return tmp_dir  # plain copy of the real config, no edit needed
+    cfg = tmp_dir / "config.yaml"
+    text = cfg.read_text()
+    if "redirects: []" not in text:
+        die(f"expected 'redirects: []' in {LUDUSAVI_CFG_DIR / 'config.yaml'}; "
+            "refusing to guess redirect syntax")
+    block = "redirects:\n"
+    for source, target in redirects:
+        block += f"  - kind: restore\n    source: {json.dumps(source)}\n    target: {json.dumps(target)}\n"
+    cfg.write_text(text.replace("redirects: []", block.rstrip("\n")))
+    log(f"temp config with redirects at {cfg}:\n{block}")
+    return tmp_dir
+
+
+def safety_backup(game: str, paths) -> Path:
+    existing = [p for p in paths if Path(p).exists()]
+    if not existing:
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", game).strip("-")
+    tar_path = SAFETY / f"{slug}-{stamp}.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tar:
+        for p in existing:
+            tar.add(p, arcname=str(p).lstrip("/"))
+    # Retention: keep the 10 newest safety snapshots per game.
+    old = sorted(SAFETY.glob(f"{slug}-*.tar.gz"))[:-10]
+    for stale in old:
+        stale.unlink(missing_ok=True)
+        log(f"pruned old safety backup {stale}")
+    return tar_path
+
+
+def cmd_pull(dry_run: bool = False, force: bool = False) -> None:
+    start_log("pull")
+    for stale in TMP.glob("pull-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+    peer_cache = CACHE / PEER
+    peer_cache.mkdir(parents=True, exist_ok=True)
+
+    src = f"{REMOTE}/{PEER}/saves"
+    out(f":: Downloading {PEER} backup set from {src}")
+    # Force byte transfer for the same reason as push: MEGA otherwise
+    # compares save files by size only.
+    rc = rclone(["sync", "--ignore-times", src, str(peer_cache)],
+                "pull-rclone.log")
+    if rc != 0:
+        die(f"rclone download failed (rc={rc}) — has {PEER} ever pushed? "
+            f"See {LOGS / 'pull-rclone.log'}")
+    out("✓ Peer backup set downloaded")
+
+    ancestors = fetch_ancestors()
+    ancestors_dirty = False
+    local_home = str(HOME.resolve())
+
+    restored, skipped, blocked, failed = [], [], [], []
+    for game in load_games():
+        out(f"\n:: {game}")
+
+        peer_time, peer_dir = backup_info(peer_cache, game)
+        if not peer_time or peer_dir is None or not peer_dir.exists():
+            out(f"  – no {PEER} backup for this game, skipping")
+            skipped.append(game)
+            continue
+
+        cache_map = cache_file_map(peer_dir)
+        if not cache_map:
+            out("  ⚠ peer backup contains no files, skipping")
+            skipped.append(game)
+            continue
+        peer_home = detect_home(cache_map.keys())
+        peer_prefix = detect_prefix(cache_map.keys())
+
+        local = live_files(game)
+        local_prefix = detect_prefix(local.keys())
+        out(f"  peer backup:  {fmt_time(peer_time)} (advisory)")
+        out(f"  local saves:  {fmt_time(newest_mtime(local.keys()))} (advisory)")
+
+        if local_prefix:
+            pid = prefix_busy(local_prefix)
+            if pid:
+                out(f"  ✗ game appears to be running (pid {pid}) — close it "
+                    "and pull again")
+                failed.append(game)
+                continue
+
+        # Content fingerprints, compared against the shared sync ancestor.
+        cache_hashes = {p: sha1_file(f) for p, f in cache_map.items()}
+        peer_fp = fingerprint(
+            {path_key(p, peer_home): h for p, h in cache_hashes.items()})
+        local_fp = fingerprint(
+            {path_key(p, local_home): sha1_file(p) for p in local
+             if Path(p).exists()})
+        ancestor = ancestors.get(game, {}).get("fingerprint")
+
+        if peer_fp == local_fp:
+            out("  ✓ already in sync (content identical)")
+            ancestors_dirty |= set_ancestor(ancestors, game, peer_fp)
+            skipped.append(game)
+            continue
+        if force:
+            out("  --force: taking the peer backup regardless of sync state")
+        elif not local:
+            out("  no local save yet — safe to restore")
+        elif ancestor is None:
+            out("  ⚠ no sync history for this game and both sides have "
+                "content — cannot tell which is newer.")
+            out("    If the PEER save is the one you want: gamesync pull --force")
+            out("    If the LOCAL save is the one you want: gamesync push")
+            blocked.append(game)
+            continue
+        elif peer_fp == ancestor:
+            out("  – local save has advanced since the last sync; nothing "
+                "to pull (push from this machine)")
+            skipped.append(game)
+            continue
+        elif local_fp != ancestor:
+            out("  ⚠ CONFLICT: both machines changed since the last sync.")
+            out("    Decide which wins: 'gamesync pull --force' takes the "
+                "peer; 'gamesync push' publishes local.")
+            blocked.append(game)
+            continue
+        else:
+            out("  peer save advanced, local unchanged — restoring")
+
+        # Prefix translation.
+        redirects = []
+        if peer_prefix:
+            if not local_prefix:
+                out("  ⚠ peer saves live in a Proton prefix but no local "
+                    "prefix was found — run the game once on this machine "
+                    "first, skipping")
+                blocked.append(game)
+                continue
+            redirects.append((peer_prefix, local_prefix))
+            out(f"  redirect: {peer_prefix}")
+            out(f"         -> {local_prefix}")
+        if peer_home and peer_home != local_home:
+            redirects.append((peer_home, local_home))
+
+        cfg_dir = make_redirect_config(redirects)
+        preview = ludusavi_api(
+            ["restore", "--path", str(peer_cache), "--preview",
+             "--no-cloud-sync", game],
+            config_dir=cfg_dir,
+        )
+        files2 = preview.get("games", {}).get(game, {}).get("files", {})
+
+        # Strict gate: ludusavi's planned targets must be EXACTLY the paths
+        # we compute by applying the redirects to every peer file ourselves.
+        expected = {apply_redirects(p, redirects) for p in cache_map}
+        actual = set(files2)
+        if not files2 or actual != expected:
+            for p in sorted(actual - expected)[:5]:
+                out(f"    unexpected target: {p}")
+            for p in sorted(expected - actual)[:5]:
+                out(f"    missing target:    {p}")
+            out("  ✗ restore preview does not match the computed targets — "
+                "NOT restoring")
+            shutil.rmtree(cfg_dir, ignore_errors=True)
+            failed.append(game)
+            continue
+
+        total = sum(i.get("bytes", 0) for i in files2.values())
+        changed = sum(1 for i in files2.values()
+                      if i.get("change") not in ("Same",))
+        out(f"  will restore {len(files2)} files ({fmt_bytes(total)}), "
+            f"{changed} changed")
+
+        if dry_run:
+            shutil.rmtree(cfg_dir, ignore_errors=True)
+            out("  [dry-run] stopping before restore")
+            skipped.append(game)
+            continue
+
+        tar_path = safety_backup(game, local.keys())
+        if tar_path:
+            out(f"  safety backup: {tar_path}")
+
+        result = ludusavi_api(
+            ["restore", "--path", str(peer_cache), "--force",
+             "--no-cloud-sync", game],
+            config_dir=cfg_dir,
+        )
+        shutil.rmtree(cfg_dir, ignore_errors=True)
+        gres = result.get("games", {}).get(game, {})
+        bad_files = {p: i for p, i in gres.get("files", {}).items()
+                     if i.get("failed")}
+        if bad_files:
+            for p in list(bad_files)[:10]:
+                out(f"    failed: {p}")
+            out(f"  ✗ restore reported {len(bad_files)} failed files")
+            failed.append(game)
+            continue
+
+        # Verify content on disk, don't just trust the success response.
+        mismatched = []
+        for p, cf in cache_map.items():
+            target = apply_redirects(p, redirects)
+            try:
+                if sha1_file(target) != cache_hashes[p]:
+                    mismatched.append(target)
+            except OSError:
+                mismatched.append(target)
+        if mismatched:
+            for p in mismatched[:5]:
+                out(f"    hash mismatch: {p}")
+            out(f"  ✗ post-restore verification FAILED for "
+                f"{len(mismatched)} files — local save may be inconsistent; "
+                f"pre-restore snapshot: {tar_path}")
+            failed.append(game)
+            continue
+
+        out(f"  ✓ restored and verified ({fmt_bytes(total)})")
+        ancestors_dirty |= set_ancestor(ancestors, game, peer_fp)
+        restored.append(game)
+
+    if ancestors_dirty and not dry_run:
+        save_ancestors(ancestors)
+
+    out(f"\n:: Pull summary — restored: {len(restored)}, "
+        f"skipped: {len(skipped)}, action required: {len(blocked)}, "
+        f"failed: {len(failed)}")
+    report_state("pull", {
+        "restored": restored, "skipped": skipped,
+        "action_required": blocked, "failed": failed,
+        "dry_run": dry_run, "force": force,
+    })
+    if failed:
+        notify(f"Pull finished with failures: {', '.join(failed)}", urgent=True)
+        sys.exit(1)
+    if blocked:
+        notify(f"Pull needs a decision: {', '.join(blocked)}", urgent=True)
+        sys.exit(ACTION_REQUIRED)
+    notify(f"Pull complete — restored: {', '.join(restored) or 'nothing'}")
+
+
+def report_state(command: str, extra: dict = None) -> None:
+    """Publish a current heartbeat while preserving save/mod history."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    previous = {}
+    try:
+        proc = subprocess.run(
+            [RCLONE, "cat", f"{REMOTE}/state/{MACHINE}.json"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if proc.returncode == 0:
+            previous = json.loads(proc.stdout)
+    except Exception:
+        previous = {}
+
+    modsync_version = None
+    modsync_path = HOME / ".local/bin/modsync"
+    if modsync_path.is_file():
+        try:
+            match = re.search(
+                r"^MS_VERSION=(\d+)$", modsync_path.read_text(),
+                flags=re.MULTILINE,
+            )
+            modsync_version = int(match.group(1)) if match else None
+        except OSError:
+            pass
+
+    state = {
+        "schema": 2,
+        "machine": MACHINE,
+        "script_version": VERSION,
+        "modsync_version": modsync_version,
+        "last_command": command,
+        "time_utc": now,
+        "games": load_games(refresh=False),
+    }
+    for key in ("saves", "mods", "health"):
+        if isinstance(previous.get(key), dict):
+            state[key] = previous[key]
+    details = {"command": command, "time_utc": now}
+    details.update(extra or {})
+    if command in ("push", "pull"):
+        state["saves"] = details
+        state.update(extra or {})  # legacy readers
+    elif command.startswith("mods-"):
+        state["mods"] = details
+    else:
+        state["health"] = details
+    p = TMP / f"state-{MACHINE}.json"
+    p.write_text(json.dumps(state, indent=2) + "\n")
+    proc = subprocess.run(
+        [RCLONE, "copyto", "--ignore-times", str(p),
+         f"{REMOTE}/state/{MACHINE}.json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        out(f"⚠ could not publish machine heartbeat: "
+            f"{proc.stderr.strip()[:120]}")
+
+
+def peer_state() -> dict:
+    try:
+        proc = subprocess.run(
+            [RCLONE, "cat", f"{REMOTE}/state/{PEER}.json"],
+            capture_output=True, text=True, timeout=60,
+        )
+        return json.loads(proc.stdout) if proc.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+def maybe_self_update(argv: list) -> None:
+    """If the remote has a newer script version, update and re-exec."""
+    if os.environ.get("GAMESYNC_NO_UPDATE") == "1":
+        return
+    try:
+        proc = subprocess.run(
+            [RCLONE, "cat", f"{REMOTE}/tools/VERSION"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return
+    if proc.returncode != 0:
+        return  # offline or remote missing — carry on with current version
+    try:
+        remote_version = int(proc.stdout.split()[0])
+    except (ValueError, IndexError):
+        return
+    if remote_version > VERSION:
+        print(f":: GameSync v{remote_version} available (running v{VERSION})"
+              " — self-updating from the remote", flush=True)
+        cmd_update()
+        env = dict(os.environ, GAMESYNC_NO_UPDATE="1")
+        os.execve(sys.executable,
+                  [sys.executable, str(Path(__file__).resolve())] + argv, env)
+
+
+def cmd_games(argv: list) -> None:
+    start_log("games")
+    games = load_games()
+    if not argv:
+        data = ludusavi_api(["backup", "--preview", "--no-cloud-sync"] + games)
+        known = set(data.get("games", {}).keys())
+        out(f"GameSync game list (shared via {REMOTE}/games.list):")
+        for g in games:
+            out(f"  {'✓' if g in known else '?'} {g}")
+        out("\n✓ = Ludusavi recognises it on this machine, "
+            "? = no save found here (maybe only on the other machine)")
+        out("Manage with: gamesync games add <name> | remove <name>")
+        return
+    action, name = argv[0], " ".join(argv[1:]).strip()
+    if action == "add" and name:
+        if name in games:
+            out(f"'{name}' is already in the list")
+            return
+        data = ludusavi_api(["backup", "--preview", "--no-cloud-sync", name])
+        if name not in data.get("games", {}):
+            out(f"⚠ Ludusavi does not recognise '{name}' on this machine.")
+            out("  Names must match Ludusavi's exactly (check its GUI, or it")
+            out("  may only exist on the other machine). Adding it anyway —")
+            out("  machines skip games they don't have.")
+        games.append(name)
+        save_games_list(games)
+        out(f"✓ Added '{name}' ({len(games)} games). It syncs on next push/pull.")
+    elif action == "remove" and name:
+        if name not in games:
+            out(f"'{name}' is not in the list")
+            return
+        games.remove(name)
+        save_games_list(games)
+        out(f"✓ Removed '{name}' ({len(games)} games). Existing backups on "
+            "the remote are kept but no longer synced.")
+    else:
+        out("usage: gamesync games [add <name>|remove <name>]")
+        sys.exit(1)
+
+
+BUNDLE_FILES = ["gamesync", "gamesync-gamemode", "gs-push", "gs-pull",
+                "modsync-ui", "sync-mods-desktop", "modsync"]
+
+
+def cmd_update() -> None:
+    """Install the complete release bundle from the remote, verifying every
+    file against the SHA-256 hashes in release.json. Falls back to
+    script-only update if no release.json exists yet."""
+    start_log("update")
+    ensure_dirs()
+    release = None
+    proc = subprocess.run(
+        [RCLONE, "cat", f"{REMOTE}/tools/release.json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode == 0:
+        try:
+            release = json.loads(proc.stdout)
+        except ValueError:
+            release = None
+
+    bindir = HOME / ".local/bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    if release is None:
+        names = {"gamesync": None}  # legacy: script only, no hash to verify
+        out("⚠ no release.json on the remote — script-only update, "
+            "no hash verification")
+    else:
+        names = {n: meta.get("sha256")
+                 for n, meta in release.get("files", {}).items()}
+
+    staged = {}
+    for name, expected in names.items():
+        safe_name = Path(name).name  # never write outside ~/.local/bin
+        tmp_f = TMP / f"update-{safe_name}"
+        tmp_f.unlink(missing_ok=True)
+        proc = subprocess.run(
+            [RCLONE, "copyto", "--ignore-times",
+             f"{REMOTE}/tools/{safe_name}", str(tmp_f)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            die(f"could not download {REMOTE}/tools/{safe_name}: "
+                f"{proc.stderr.strip()[:120]}")
+        if expected and sha256_file(tmp_f) != expected:
+            die(f"SHA-256 mismatch for {safe_name} — corrupt or partial "
+                "download, refusing to install")
+        staged[safe_name] = tmp_f
+
+    if "gamesync" in staged:
+        chk = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(staged["gamesync"])],
+            capture_output=True, text=True,
+        )
+        if chk.returncode != 0:
+            die(f"downloaded script does not compile, keeping current "
+                f"version: {chk.stderr.strip()[:200]}")
+    shell_files = set(staged) - {"gamesync"}
+    for name in sorted(shell_files):
+        chk = subprocess.run(
+            ["bash", "-n", str(staged[name])], capture_output=True, text=True,
+        )
+        if chk.returncode != 0:
+            die(f"downloaded {name} fails bash syntax validation; keeping "
+                f"current bundle: {chk.stderr.strip()[:200]}")
+
+    rollback = {}
+    installed = []
+    try:
+        for name, tmp_f in staged.items():
+            dest = bindir / name
+            if dest.exists():
+                old = TMP / f"rollback-{name}"
+                shutil.copy2(dest, old)
+                rollback[name] = old
+            tmp_f.replace(dest)
+            dest.chmod(0o755)
+            installed.append(name)
+            out(f"  ✓ {dest}")
+    except OSError as exc:
+        for name in reversed(installed):
+            dest = bindir / name
+            old = rollback.get(name)
+            if old and old.exists():
+                old.replace(dest)
+            else:
+                dest.unlink(missing_ok=True)
+        die(f"bundle installation failed and was rolled back: {exc}")
+    if "modsync-ui" in staged:
+        install_modsync_shortcut()
+    if "sync-mods-desktop" in staged:
+        install_syncmods_shortcut()
+    label = f"v{release.get('version', '?')}" if release else "(legacy)"
+    out(f"✓ Updated {len(staged)} file(s) to release {label}")
+
+
+def cmd_release() -> None:
+    """Publish the local bundle as the new release: upload all files,
+    release.json with SHA-256 hashes, and VERSION. CHANGELOG.md must still
+    be appended manually — this command reminds you."""
+    start_log("release")
+    ensure_dirs()
+    bindir = HOME / ".local/bin"
+    chk = subprocess.run(
+        [sys.executable, "-m", "py_compile", str(bindir / "gamesync")],
+        capture_output=True, text=True,
+    )
+    if chk.returncode != 0:
+        die(f"local gamesync does not compile: {chk.stderr.strip()[:200]}")
+    remote_version = 0
+    proc = subprocess.run(
+        [RCLONE, "cat", f"{REMOTE}/tools/VERSION"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode == 0:
+        try:
+            remote_version = int(proc.stdout.strip())
+        except ValueError:
+            die("remote tools/VERSION is invalid")
+    if VERSION <= remote_version:
+        die(f"release version must be greater than remote v{remote_version}; "
+            f"local script is v{VERSION}")
+    modsync_text = (bindir / "modsync").read_text()
+    match = re.search(r"^MS_VERSION=(\d+)$", modsync_text, re.MULTILINE)
+    if not match or int(match.group(1)) != VERSION:
+        die("modsync MS_VERSION must match GameSync VERSION for a suite release")
+
+    files = {}
+    for name in BUNDLE_FILES:
+        p = bindir / name
+        if not p.is_file():
+            die(f"bundle file missing: {p}")
+        if name == "gamesync":
+            check_cmd = [sys.executable, "-m", "py_compile", str(p)]
+        else:
+            check_cmd = ["bash", "-n", str(p)]
+        chk = subprocess.run(check_cmd, capture_output=True, text=True)
+        if chk.returncode != 0:
+            die(f"bundle validation failed for {name}: "
+                f"{chk.stderr.strip()[:200]}")
+        proc = subprocess.run(
+            [RCLONE, "copyto", "--ignore-times", str(p),
+             f"{REMOTE}/tools/{name}"],
+            capture_output=True, text=True, timeout=300,
+        )
+        if proc.returncode != 0:
+            die(f"upload failed for {name}: {proc.stderr.strip()[:120]}")
+        files[name] = {"sha256": sha256_file(p)}
+        out(f"  ✓ uploaded {name}")
+
+    release = {
+        "version": VERSION,
+        "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "published_by": MACHINE or "mac",
+        "files": files,
+    }
+    rel_f = TMP / "release.json"
+    rel_f.write_text(json.dumps(release, indent=2) + "\n")
+    ver_f = TMP / "VERSION"
+    ver_f.write_text(str(VERSION))
+    # Publish metadata before activating tools/VERSION. Existing clients stay
+    # on the old release until the final small pointer is written.
+    proc = subprocess.run(
+        [RCLONE, "copyto", "--ignore-times", str(rel_f),
+         f"{REMOTE}/tools/release.json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        die(f"upload failed for release.json: {proc.stderr.strip()[:120]}")
+
+    modsync = bindir / "modsync"
+    for src, dst in ((modsync, f"{REMOTE}/modsync/modsync"),
+                     (ver_f, f"{REMOTE}/modsync/VERSION"),
+                     (ver_f, f"{REMOTE}/tools/VERSION")):
+        proc = subprocess.run(
+            [RCLONE, "copyto", "--ignore-times", str(src), dst],
+            capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0:
+            die(f"upload failed for {dst}: {proc.stderr.strip()[:120]}")
+    out(f"✓ Published release v{VERSION} "
+        f"({len(files)} files, hashes in release.json)")
+    out("→ Now append an entry to tools/CHANGELOG.md describing the change")
+
+
+def cmd_status() -> None:
+    start_log("status")
+    games = load_games()
+    out(f"GameSync status — machine: {MACHINE}, peer: {PEER}")
+    out(f"Games: {', '.join(games)}\n")
+    for game in games:
+        out(f":: {game}")
+        local_backup = backup_when(BACKUPS, game) if BACKUPS.exists() else 0
+        out(f"  local live save:   {fmt_time(newest_mtime(live_files(game).keys()))}")
+        out(f"  local backup:      {fmt_time(local_backup)}")
+        peer_cache = CACHE / PEER
+        peer_time = backup_when(peer_cache, game) if peer_cache.exists() else 0
+        out(f"  cached {PEER} backup: {fmt_time(peer_time)} "
+            "(run 'gamesync pull --dry-run' to refresh)")
+    out("\n:: Remote")
+    for machine in (MACHINE, PEER):
+        proc = subprocess.run(
+            [RCLONE, "size", f"{REMOTE}/{machine}/saves", "--json"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode == 0:
+            info = json.loads(proc.stdout)
+            out(f"  {machine}: {info['count']} files, {fmt_bytes(info['bytes'])}")
+        else:
+            out(f"  {machine}: not present on remote")
+    ps = peer_state()
+    if ps:
+        out(f"\n:: Peer ({PEER}) last reported")
+        out(f"  {ps.get('last_command', '?')} at {ps.get('time_utc', '?')} "
+            f"running script v{ps.get('script_version', '?')}"
+            + ("" if ps.get("script_version") == VERSION
+               else f" — THIS machine runs v{VERSION}; versions align on the "
+                    "peer's next command (auto-update)"))
+    report_state("status", {"result": "ok"})
+
+
+def cmd_doctor() -> None:
+    start_log("doctor")
+    out(f"GameSync doctor (script v{VERSION})")
+    ok = True
+
+    def check(label: str, passed: bool, detail: str = "") -> None:
+        nonlocal ok
+        mark = "✓" if passed else "✗"
+        out(f"{mark} {label}" + (f" — {detail}" if detail else ""))
+        if not passed:
+            ok = False
+
+    check("Machine detected", MACHINE is not None,
+          MACHINE or f"unknown home user '{HOME.name}'")
+    check("Flatpak", shutil.which("flatpak") is not None)
+    check("rclone", Path(RCLONE).is_file() or shutil.which(RCLONE) is not None,
+          RCLONE)
+    modsync_path = HOME / ".local/bin/modsync"
+    check("modsync installed", modsync_path.is_file(), str(modsync_path))
+    check("Ludusavi config", (LUDUSAVI_CFG_DIR / "config.yaml").exists(),
+          str(LUDUSAVI_CFG_DIR / "config.yaml"))
+    if (LUDUSAVI_CFG_DIR / "config.yaml").exists():
+        cfg_text = (LUDUSAVI_CFG_DIR / "config.yaml").read_text()
+        check("Ludusavi cloud sync disabled", "synchronize: false" in cfg_text)
+        check("Redirects key present (needed by pull)",
+              "redirects:" in cfg_text)
+    try:
+        proc = ludusavi(["--version"], timeout=60)
+        version = proc.stdout.strip()
+        check("Ludusavi runs", proc.returncode == 0, version)
+    except Exception as e:
+        check("Ludusavi runs", False, str(e))
+    proc = subprocess.run(
+        [RCLONE, "about", "--json", REMOTE.split(":")[0] + ":"],
+        capture_output=True, text=True, timeout=60,
+    )
+    check("Remote reachable", proc.returncode == 0,
+          REMOTE.split(":")[0] + ":" +
+          ("" if proc.returncode == 0 else f" ({proc.stderr.strip()[:120]})"))
+    if proc.returncode == 0:
+        try:
+            about = json.loads(proc.stdout)
+            total, used = about.get("total"), about.get("used")
+            if total and used is not None:
+                pct = 100 * used / total
+                gib = 1024 ** 3
+                check("Mega storage", pct < 80,
+                      f"{used / gib:.1f} / {total / gib:.0f} GiB used "
+                      f"({pct:.0f}%)" +
+                      ("" if pct < 80 else " — prune snapshots/archives soon"))
+        except (ValueError, ZeroDivisionError):
+            pass
+    out(f"\nMachine: {MACHINE}")
+    out(f"Peer:    {PEER}")
+    out(f"Backup:  {BACKUPS}")
+    out(f"Remote:  {REMOTE}/{MACHINE}/saves")
+    out(f"\n{'✓ GameSync is ready' if ok else '✗ GameSync has problems'}")
+    report_state("doctor", {"result": "ok" if ok else "failed"})
+    sys.exit(0 if ok else 1)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    # The Mac is an upload/inspection station, not a save-sync peer. Permit it
+    # to publish a tested bundle, but keep every runtime sync command blocked.
+    if MACHINE is None and args[:1] != ["release"]:
+        print(f"gamesync: unknown machine (home user '{HOME.name}'); "
+              "expected 'deck' or 'bazzite'", file=sys.stderr)
+        sys.exit(1)
+    if not args or args[0] in ("-h", "--help"):
+        print("usage: gamesync {push|pull [--dry-run] [--force]|status|"
+              "games [add|remove <name>]|mods {push|pull|status|list|add|"
+              "remove|remove-item}|snapshots|update|release|doctor}")
+        sys.exit(0 if args else 1)
+    cmd = args[0]
+    if (cmd in ("push", "pull", "update", "release") or
+            (cmd == "mods" and len(args) > 1 and
+             args[1] in ("push", "pull", "remove-item"))):
+        acquire_lock()
+    # update/release are explicit publishing ops; everything else self-updates
+    if cmd not in ("update", "release"):
+        maybe_self_update(args)
+    # A pre-v8 updater can install modsync-ui from release.json but cannot
+    # itself know to create the desktop entry. After re-exec into the new
+    # script, heal that final bootstrap step once on either device.
+    if (MACHINE is not None and
+            (HOME / ".local/bin/modsync-ui").is_file() and
+            not (HOME / ".local/share/applications/mod-sync.desktop").is_file()):
+        install_modsync_shortcut()
+    if cmd == "push":
+        cmd_push()
+    elif cmd == "pull":
+        cmd_pull(dry_run="--dry-run" in args[1:], force="--force" in args[1:])
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "games":
+        cmd_games(args[1:])
+    elif cmd == "mods":
+        cmd_mods(args[1:])
+    elif cmd == "snapshots":
+        cmd_snapshots()
+    elif cmd == "update":
+        cmd_update()
+    elif cmd == "release":
+        cmd_release()
+    elif cmd == "doctor":
+        cmd_doctor()
+    else:
+        print(f"gamesync: unknown command '{cmd}'", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

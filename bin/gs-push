@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Steam "Save Push" shortcut target. The old Ludusavi Cloud/Google Drive
+# implementation is retired (backup in ~/.local/share/gamesync/safety/).
+exec "$HOME/.local/bin/gamesync-gamemode" push

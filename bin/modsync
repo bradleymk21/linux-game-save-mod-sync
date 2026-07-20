@@ -1,0 +1,841 @@
+#!/usr/bin/env bash
+# modsync — one entry point for syncing game mods across machines
+# (Bazzite <-> Steam Deck) via the GameSync Mega remote.
+#
+# Usage:
+#   modsync                       # sync mods for ALL configured games
+#   modsync <game>                # sync one game
+#   modsync enable <game> workshop:<id> # override a versioned compatibility skip
+#   modsync <game> <cmd...>       # Steam launch option form:
+#                                 #   modsync palworld %command%
+#
+# Games are defined by small config files, not scripts:
+#   ~/.config/modsync/games/<game>.conf   (shared; pulled from cloud each run)
+#   ~/.config/modsync/local/<game>.conf   (optional per-machine overrides)
+#
+# Handlers:
+#   ue4ss_workshop — UE games modded via UE4SS + Steam Workshop + Nexus zips
+#                    (workshop mirror, Downloads scanner, skip lists)
+#   folder_mirror  — games whose mods are plain folders; the AUTHORITY
+#                    machine pushes (with deletions), others pull
+#
+# Bump MS_VERSION on every edit: the machine with the higher version
+# publishes the script to the cloud; other machines self-update.
+set -uo pipefail
+
+MS_VERSION=16
+REMOTE_ROOT="mega:gamesync/modsync"
+SUITE_ROOT="${REMOTE_ROOT%/modsync}"
+CONF_DIR="$HOME/.config/modsync"
+GAMES_DIR="$CONF_DIR/games"
+LOCAL_DIR="$CONF_DIR/local"
+STATE_ROOT="$CONF_DIR/state"
+CACHE_ROOT="$HOME/.local/share/modsync"
+LOG="$CONF_DIR/last-sync.log"
+RCLONE="$(command -v rclone || true)"
+[ -x "${RCLONE:-}" ] || RCLONE="/home/linuxbrew/.linuxbrew/bin/rclone"  # Game Mode PATH
+MS_MACHINE="${MS_MACHINE:-$(hostname 2>/dev/null || uname -n)}"  # SteamOS has no hostname binary
+
+mkdir -p "$GAMES_DIR" "$LOCAL_DIR" "$STATE_ROOT" "$CACHE_ROOT"
+exec 3>"$LOG"
+say() { echo "$*"; echo "$*" >&3; }
+
+acquire_suite_lock() {
+    [ "${GAMESYNC_LOCK_HELD:-}" = 1 ] && return 0
+    mkdir -p "$HOME/.local/share/gamesync"
+    exec 9>"$HOME/.local/share/gamesync/lock"
+    if [ -n "${MS_LAUNCH_MODE:-}" ]; then
+        flock -w 60 9 || {
+            say "another GameSync operation is still running; launching without a mod refresh"
+            SKIP_SYNC=1
+        }
+    elif ! flock -n 9; then
+        say "another GameSync operation is already running — wait for it to finish"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------- cloud core
+CLOUD_OK=""
+cloud_init() {
+    [ -x "$RCLONE" ] && timeout 15 "$RCLONE" mkdir "$REMOTE_ROOT" >/dev/null 2>&1 || {
+        say "cloud sync skipped (offline or rclone unavailable)"; return 1; }
+    CLOUD_OK=1
+    local rv tmpu release expected actual
+    rv="$(timeout 15 "$RCLONE" cat "$REMOTE_ROOT/VERSION" 2>/dev/null | tr -dc '0-9')"; rv="${rv:-0}"
+    if [ "$rv" -gt "$MS_VERSION" ] && [ -z "${MS_NO_UPDATE:-}" ]; then
+        tmpu="$(mktemp)"
+        release="$(mktemp)"
+        timeout 60 "$RCLONE" cat "$SUITE_ROOT/tools/release.json" >"$release" 2>/dev/null || {
+            rm -f "$tmpu" "$release"
+            say "modsync update failed: release.json unavailable"
+            return 1
+        }
+        expected="$(python3 - "$release" <<'PYEOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["files"]["modsync"]["sha256"])
+except Exception:
+    pass
+PYEOF
+)"
+        if [ -n "$expected" ] \
+           && timeout 60 "$RCLONE" copyto --ignore-times "$REMOTE_ROOT/modsync" "$tmpu" 2>/dev/null \
+           && [ -s "$tmpu" ] && bash -n "$tmpu"; then
+            actual="$(python3 - "$tmpu" <<'PYEOF'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PYEOF
+)"
+        else
+            actual=""
+        fi
+        if [ "$actual" = "$expected" ]; then
+            chmod +x "$tmpu"
+            mv -f "$tmpu" "$0"
+            rm -f "$release"
+            say "self-updated to cloud v$rv; re-running"
+            exec env MS_NO_UPDATE=1 "$0" "$@"
+        fi
+        rm -f "$tmpu" "$release"
+        say "modsync update failed: hash or syntax verification failed"
+        return 1
+    elif [ "$rv" -lt "$MS_VERSION" ]; then
+        say "cloud modsync is older than this copy; publish with 'gamesync release'"
+    fi
+    # game configs are cloud-authoritative: pull, then push any new local ones
+    timeout 60 "$RCLONE" copy --ignore-times "$REMOTE_ROOT/games" "$GAMES_DIR" 2>/dev/null || return 1
+    timeout 60 "$RCLONE" copy --ignore-times "$GAMES_DIR" "$REMOTE_ROOT/games" 2>/dev/null || return 1
+}
+
+# union-merge a small state file with its cloud copy, then push it back
+merge_list() { # <game> <file>
+    [ -n "$CLOUD_OK" ] || return 0
+    local f="$STATE_ROOT/$1/$2" tmpf
+    tmpf="$(mktemp)"
+    timeout 15 "$RCLONE" cat "$REMOTE_ROOT/$1/$2" >"$tmpf" 2>/dev/null || true
+    sort -u "$tmpf" "$f" | grep -v '^$' >"$tmpf.m" || true
+    mv "$tmpf.m" "$f"; rm -f "$tmpf"
+    timeout 15 "$RCLONE" copyto --ignore-times "$f" "$REMOTE_ROOT/$1/$2" 2>/dev/null
+}
+
+load_game_conf() { # strict key=value parser; cloud config is data, not code
+    local file="$1" line key value
+    [ -f "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        [ -n "${line//[[:space:]]/}" ] || continue
+        [[ "$line" == *=* ]] || { say "invalid config line in $file"; return 1; }
+        key="${line%%=*}"
+        key="${key//[[:space:]]/}"
+        value="${line#*=}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "$key" in
+            HANDLER|APPID|PROJ|GAME_DIR|MIRROR_DIRS|AUTHORITY) ;;
+            *) say "unsupported config key '$key' in $file"; return 1 ;;
+        esac
+        case "$value" in
+            *'$('*|*'`'*|*';'*|*'|'*|*'&'*|*'>'*|*'<')
+                say "unsafe config value for '$key' in $file"; return 1 ;;
+        esac
+        if [[ "$value" == \"*\" && "$value" == *\" ]] ||
+           [[ "$value" == \'*\' && "$value" == *\' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        value="${value//\$\{HOME\}/$HOME}"
+        value="${value//\$HOME/$HOME}"
+        printf -v "$key" '%s' "$value"
+    done <"$file"
+}
+
+# --------------------------------------------------------------- cloud inbox
+# `gamesync/Mods to install/` is the user-facing drop folder (any device).
+# The Mac's megamods agent processes it every 5 min WHILE AWAKE; the gaming
+# machines now handle the simple cases themselves so drops work even when
+# the Mac is asleep. Coexistence: whoever runs first wins (moveto of the
+# original is the commit; a lost race just skips). Conservative split:
+#   - plain .zip Palworld layouts (incl. known repacks) → publish + added/
+#   - .pck/Godot packages, rar/7z, odd-but-modlike zips → LEFT for the Mac
+#   - clearly-not-a-mod zips → not-recognised/
+INBOX_OVERRIDE="${MS_INBOX:-}"
+normalize_palworld_zip() { # <in.zip> <out.zip>  rc: 0=ok 2=leave-for-mac 3=reject
+    python3 - "$1" "$2" <<'PYEOF'
+import re, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    zin = zipfile.ZipFile(src)
+except Exception:
+    sys.exit(3)
+names = [i.filename for i in zin.infolist() if not i.is_dir()]
+if not names:
+    sys.exit(3)
+if any(n.startswith("/") or ".." in n.split("/") for n in names):
+    sys.exit(3)
+if any(n.lower().endswith(".pck") for n in names):
+    sys.exit(2)  # Godot/StS2 package — the Mac's scanner owns those
+
+ACCEPT = re.compile(r"^(Pal/|LogicMods/|PalSchema/|Paks/.+\.pak|~mods/|Mods/[^/]+/|Scripts/)")
+WRAPPED = re.compile(r"^[^/]+/Scripts/main\.lua$")
+LOWER_WRAPPED = re.compile(r"^([^/]+)/scripts/(main\.lua)$")
+SCHEMA_DIRS = {"blueprints", "items", "raw", "pals", "translations"}
+
+def write(mapper):
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for n in names:
+            m = mapper(n)
+            if m:
+                zout.writestr(m, zin.read(n))
+    sys.exit(0)
+
+if any(ACCEPT.match(n) or WRAPPED.match(n) for n in names):
+    write(lambda n: n)                                   # already accepted
+if any(LOWER_WRAPPED.match(n) for n in names):           # lowercase scripts/
+    write(lambda n: re.sub(r"^([^/]+)/scripts/", r"\1/Scripts/", n))
+tops = {n.split("/")[0] for n in names}
+def schema_content(prefix):
+    return any(n.startswith(prefix + d + "/") and n.endswith((".jsonc", ".json"))
+               for n in names for d in SCHEMA_DIRS)
+if len(tops) == 1 and "/" in names[0]:
+    top = names[0].split("/")[0]
+    if schema_content(top + "/") or (top + "/metadata.json") in names:
+        write(lambda n: "PalSchema/" + n.split("/", 1)[1])  # bare schema folder
+if tops <= SCHEMA_DIRS and schema_content(""):
+    write(lambda n: "PalSchema/" + n)                    # schema dirs at root
+root_paks = [n for n in names if "/" not in n and n.lower().endswith(".pak")]
+if root_paks:
+    if any(n.lower().endswith(".modconfig.json") for n in names):
+        write(lambda n: "LogicMods/" + n)                # BP mod at zip root
+    write(lambda n: "~mods/" + n)                        # loose pak(s)
+modlike = (".pak", ".lua", ".jsonc", ".json", ".dll")
+sys.exit(2 if any(n.lower().endswith(modlike) for n in names) else 3)
+PYEOF
+}
+
+process_inbox() {
+    [ -n "$CLOUD_OK" ] || return 0
+    local inbox="${INBOX_OVERRIDE:-${REMOTE_ROOT%/modsync}/Mods to install}"
+    local files f tmpd rc result=0
+    files="$(timeout 30 "$RCLONE" lsf "$inbox" --files-only --max-depth 1 2>/dev/null)"
+    [ -n "$files" ] || return 0
+    tmpd="$(mktemp -d)"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        case "${f,,}" in
+            *.zip) ;;
+            *) say "inbox: leaving '$f' for the Mac (not a zip)"; continue ;;
+        esac
+        timeout 300 "$RCLONE" copyto --ignore-times "$inbox/$f" "$tmpd/in.zip" 2>/dev/null || {
+            say "inbox: failed to download '$f'"
+            result=1
+            continue
+        }
+        normalize_palworld_zip "$tmpd/in.zip" "$tmpd/out.zip"; rc=$?
+        if [ $rc -eq 0 ]; then
+            timeout 300 "$RCLONE" copyto --ignore-times "$tmpd/out.zip" "$REMOTE_ROOT/palworld/archives/$f" 2>/dev/null || {
+                say "inbox: failed to publish '$f'"
+                result=1
+                continue
+            }
+            timeout 30 "$RCLONE" moveto "$inbox/$f" "$inbox/added/$f" 2>/dev/null \
+                && say "inbox: published '$f' to palworld archives" \
+                || say "inbox: '$f' already claimed by another agent"
+        elif [ $rc -eq 3 ]; then
+            timeout 30 "$RCLONE" moveto "$inbox/$f" "$inbox/not-recognised/$f" 2>/dev/null || result=1
+            say "inbox: '$f' not recognised as a mod → not-recognised/"
+        else
+            say "inbox: leaving '$f' for the Mac (needs special handling)"
+        fi
+        rm -f "$tmpd/in.zip" "$tmpd/out.zip"
+    done <<<"$files"
+    rm -rf "$tmpd"
+    return "$result"
+}
+
+archive_family_key() { # <archive.zip> — normalized installed-manifest stem
+    local f
+    f="$(basename "$1" .zip)"
+    f="${f%%-[0-9]*}"
+    printf '%s' "$f" | tr ' /' '__'
+}
+
+archive_manifests_own_path() { # <installed-dir> <path>
+    local instdir="$1" target="$2" manifest
+    for manifest in "$instdir"/*.list; do
+        [ -f "$manifest" ] || continue
+        grep -Fqx -- "$target" "$manifest" && return 0
+    done
+    return 1
+}
+
+archive_manifest_has_missing_path() { # <manifest>
+    local manifest="$1" target
+    [ -f "$manifest" ] || return 1
+    while IFS= read -r target; do
+        [ -n "$target" ] || continue
+        [ -e "$target" ] || return 0
+    done <"$manifest"
+    return 1
+}
+
+path_owned_outside_archive_manifest() { # <state-dir> <excluded-manifest> <path>
+    local state="$1" excluded="$2" target="$3" manifest
+    if [ -f "$state/installed.list" ] && grep -Fqx -- "$target" "$state/installed.list"; then
+        return 0
+    fi
+    for manifest in "$state/installed"/*.list; do
+        [ -f "$manifest" ] || continue
+        [ "$manifest" = "$excluded" ] && continue
+        grep -Fqx -- "$target" "$manifest" && return 0
+    done
+    return 1
+}
+
+prune_recorded_archive_paths() { # <game> <game-dir> <project> <manifest>
+    local game="$1" game_dir="$2" proj="$3" manifest="$4"
+    [ -f "$manifest" ] || return 0
+    local ue4ss_dir="$game_dir/$proj/Binaries/Win64/ue4ss"
+    local logicmods="$game_dir/$proj/Content/Paks/LogicMods"
+    local pakmods="$game_dir/$proj/Content/Paks/~mods"
+    local state="${manifest%/installed/*}" target
+    while IFS= read -r target; do
+        [ -n "$target" ] || continue
+        case "$target" in
+            "$ue4ss_dir"/*|"$logicmods"/*|"$pakmods"/*|"$game_dir/$proj/Content/Paks"/*)
+                if path_owned_outside_archive_manifest "$state" "$manifest" "$target"; then
+                    say "$game: keep shared $target (owned by another source)"
+                elif [ -d "$target" ]; then
+                    rm -rf "$target" && say "$game: pruned $target"
+                elif [ -e "$target" ]; then
+                    rm -f "$target" && say "$game: pruned $target"
+                fi
+                ;;
+        esac
+    done <"$manifest"
+    rm -f "$manifest"
+    find "$ue4ss_dir/Mods" -mindepth 1 -type d -empty -delete 2>/dev/null
+}
+
+game_is_running() { # <steam app id>
+    local appid="$1" envf
+    [ -d /proc ] || return 1
+    for envf in /proc/[0-9]*/environ; do
+        [ -r "$envf" ] || continue
+        tr '\0' '\n' <"$envf" 2>/dev/null |
+            grep -Eq "^(SteamAppId|STEAM_COMPAT_APP_ID)=$appid$" &&
+            return 0
+    done
+    return 1
+}
+
+# ------------------------------------------------------- handler: ue4ss_workshop
+# Conf vars: APPID, PROJ (UE project folder, e.g. Pal), GAME_DIR
+handler_ue4ss_workshop() {
+    local game="$1"
+    local handler_rc=0
+    # Steam keeps workshop content in the same LIBRARY as the game — an
+    # SD-card install has its workshop on the SD card, not in the home
+    # library (this hid the Deck's already-downloaded items).
+    local LIBROOT="${GAME_DIR%/common/*}"
+    local WS_DIR="$LIBROOT/workshop/content/$APPID"
+    local ACF="$LIBROOT/workshop/appworkshop_$APPID.acf"
+    if [ ! -d "$WS_DIR" ] && [ -d "$HOME/.local/share/Steam/steamapps/workshop/content/$APPID" ]; then
+        WS_DIR="$HOME/.local/share/Steam/steamapps/workshop/content/$APPID"
+        ACF="$HOME/.local/share/Steam/steamapps/workshop/appworkshop_$APPID.acf"
+    fi
+    local UE4SS_DIR="$GAME_DIR/$PROJ/Binaries/Win64/ue4ss"
+    local WIN64="$GAME_DIR/$PROJ/Binaries/Win64"
+    local LOGICMODS="$GAME_DIR/$PROJ/Content/Paks/LogicMods"
+    local PAKMODS="$GAME_DIR/$PROJ/Content/Paks/~mods"
+    local STATE="$STATE_ROOT/$game" CACHE="$CACHE_ROOT/$game"
+    local SKIP_FILE="$STATE/skip.list" PROCESSED="$STATE/processed-archives.list"
+    local MANIFEST="$STATE/installed.list"
+    mkdir -p "$STATE" "$CACHE/archives" "$UE4SS_DIR/Mods" "$LOGICMODS" "$PAKMODS"
+    touch "$SKIP_FILE" "$STATE/dl-skip.list" "$STATE/blocked.list" "$STATE/enabled.list" "$PROCESSED"
+    LAUNCH_ENV="WINEDLLOVERRIDES=dwmapi=n,b"
+
+    # Mega allows duplicate filenames and repeated small uploads have created
+    # them (rclone cat then returns an arbitrary copy) — self-heal first.
+    [ -n "$CLOUD_OK" ] && timeout 60 "$RCLONE" dedupe --dedupe-mode newest "$REMOTE_ROOT/$game" >/dev/null 2>&1
+    merge_list "$game" skip.list
+    merge_list "$game" dl-skip.list
+    merge_list "$game" blocked.list
+    merge_list "$game" enabled.list
+    if [ -n "$CLOUD_OK" ]; then
+        timeout 120 "$RCLONE" copy --ignore-times "$REMOTE_ROOT/$game/archives" "$CACHE/archives" 2>/dev/null || {
+            say "$game: failed to refresh cloud archives"
+            handler_rc=1
+        }
+        # UE4SS proxy dll isn't part of the workshop loader item. The CLOUD
+        # copy is authoritative: a stale local proxy (e.g. a 2024-era one
+        # left in an old install) once got blind-uploaded and poisoned the
+        # cloud, and old proxies fail SILENTLY (no UE4SS.log). Pull replaces
+        # a size-mismatched local copy; upload only seeds an empty cloud.
+        if timeout 15 "$RCLONE" lsf "$REMOTE_ROOT/$game/dwmapi.dll" 2>/dev/null | grep -q .; then
+            timeout 60 "$RCLONE" copy --ignore-times "$REMOTE_ROOT/$game/dwmapi.dll" "$WIN64" 2>/dev/null \
+                && say "$game: UE4SS proxy dll synced from cloud" || {
+                    say "$game: failed to refresh UE4SS proxy dll"
+                    handler_rc=1
+                }
+        elif [ -f "$WIN64/dwmapi.dll" ]; then
+            timeout 60 "$RCLONE" copy --ignore-times "$WIN64/dwmapi.dll" "$REMOTE_ROOT/$game" 2>/dev/null
+        fi
+        # Workshop cloud mirror: Steam only downloads subscribed items on
+        # machines it feels like syncing; a machine that HAS them publishes
+        # the exact set (incl. the acf, needed for skip-list timeupdated
+        # keys), a machine without uses the mirror as its workshop dir.
+        if [ -d "$WS_DIR" ] && [ -n "$(ls -A "$WS_DIR" 2>/dev/null)" ]; then
+            timeout 300 "$RCLONE" sync --ignore-times "$WS_DIR" "$REMOTE_ROOT/$game/workshop" 2>/dev/null || {
+                say "$game: failed to publish Workshop mirror"
+                handler_rc=1
+            }
+            [ -f "$ACF" ] && timeout 30 "$RCLONE" copyto --ignore-times "$ACF" "$REMOTE_ROOT/$game/appworkshop.acf" 2>/dev/null
+        elif timeout 15 "$RCLONE" lsf "$REMOTE_ROOT/$game/workshop" 2>/dev/null | grep -q .; then
+            mkdir -p "$CACHE/workshop"
+            if timeout 300 "$RCLONE" sync --ignore-times "$REMOTE_ROOT/$game/workshop" "$CACHE/workshop" 2>/dev/null; then
+                WS_DIR="$CACHE/workshop"
+                timeout 30 "$RCLONE" copyto --ignore-times "$REMOTE_ROOT/$game/appworkshop.acf" "$CACHE/appworkshop.acf" 2>/dev/null \
+                    && ACF="$CACHE/appworkshop.acf"
+                say "$game: using cloud workshop mirror ($(ls "$WS_DIR" | wc -l) items)"
+            fi
+        fi
+    fi
+
+    # Removal propagation (v11). Every extract records its installed paths
+    # in state/<game>/installed/<family>.list. When a family lands on
+    # dl-skip (removed on ANY machine): purge the cached zip (before the
+    # cache re-upload below, which used to resurrect removed zips on the
+    # remote), delete its recorded files locally, and self-heal the remote.
+    # First v11 run: reset PROCESSED once so existing zips re-extract and
+    # get their lists (clean-replace makes re-extraction safe).
+    local INSTDIR="$STATE/installed"
+    [ -d "$INSTDIR" ] || { mkdir -p "$INSTDIR"; : >"$PROCESSED"; say "$game: first v11 run — re-extracting archives to record install manifests"; }
+    # Reconcile old same-machine removals made by v9-v11. Those versions
+    # deleted the cache zip before the next-run purge could consult its
+    # manifest, leaving installed files behind on the machine that removed it.
+    local fam old target removed_key removed_term
+    while IFS= read -r removed_term; do
+        [ -n "$removed_term" ] || continue
+        removed_key="$(archive_family_key "$removed_term.zip")"
+        prune_recorded_archive_paths "$game" "$GAME_DIR" "$PROJ" "$INSTDIR/$removed_key.list"
+    done <"$STATE/dl-skip.list"
+
+    for zip in "$CACHE/archives"/*.zip; do
+        [ -f "$zip" ] || continue
+        if [ -s "$STATE/dl-skip.list" ] && basename "$zip" | grep -qif "$STATE/dl-skip.list"; then
+            say "$game: purge $(basename "$zip") (removed on another machine)"
+            timeout 30 "$RCLONE" deletefile "$REMOTE_ROOT/$game/archives/$(basename "$zip")" 2>/dev/null
+            rm -f "$zip"
+            fam="$(archive_family_key "$zip")"
+            prune_recorded_archive_paths "$game" "$GAME_DIR" "$PROJ" "$INSTDIR/$fam.list"
+        fi
+    done
+
+    # One archive per mod FAMILY (name up to the first -<digit>, the Nexus
+    # "ModName-id-version-…" convention): an updated upload retires the
+    # older zip locally AND on the remote, so every machine converges on
+    # the newest and a fresh install can't resurrect an old version.
+    local -A _fam_newest
+    for zip in "$CACHE/archives"/*.zip; do
+        [ -f "$zip" ] || continue
+        fam="$(basename "$zip" .zip)"; fam="${fam%%-[0-9]*}"; fam="${fam,,}"; fam="${fam// /}"
+        if [ -n "${_fam_newest[$fam]:-}" ]; then
+            if [ "$zip" -nt "${_fam_newest[$fam]}" ]; then old="${_fam_newest[$fam]}"; _fam_newest[$fam]="$zip"; else old="$zip"; fi
+            say "$game: retire $(basename "$old") (superseded by $(basename "${_fam_newest[$fam]}"))"
+            timeout 30 "$RCLONE" deletefile "$REMOTE_ROOT/$game/archives/$(basename "$old")" 2>/dev/null
+            rm -f "$old"
+        else
+            _fam_newest[$fam]="$zip"
+        fi
+    done
+
+    local NEW_MANIFEST; NEW_MANIFEST="$(mktemp)"
+    copy_file() { mkdir -p "$2"; cp -f "$1" "$2/" && echo "$2/$(basename "$1")" >>"$NEW_MANIFEST"; }
+    copy_tree() {
+        local f rel
+        while IFS= read -r -d '' f; do
+            rel="${f#"$1"/}"
+            mkdir -p "$2/$(dirname "$rel")"
+            cp -f "$f" "$2/$rel" && echo "$2/$rel" >>"$NEW_MANIFEST"
+        done < <(find "$1" -type f -print0)
+    }
+    is_mod_listing() {
+        grep -qiE '\.pck$' <<<"$1" && return 1  # Godot package → different game
+        grep -qE "^($PROJ/|LogicMods/|PalSchema/|Paks/.*\.pak|~mods/|Mods/[^/]+/|Scripts/)" <<<"$1" \
+            || grep -qE "^[^/]+/Scripts/main\.lua$" <<<"$1"  # folder-wrapped lua mod
+    }
+    install_archive() {
+        local zip="$1" tmp name
+        tmp="$(mktemp -d)"
+        python3 - "$zip" <<'PYEOF' || { rm -rf "$tmp"; return 1; }
+import pathlib, stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    seen = set()
+    for info in zf.infolist():
+        p = pathlib.PurePosixPath(info.filename)
+        mode = (info.external_attr >> 16) & 0o170000
+        if p.is_absolute() or ".." in p.parts or info.filename in seen:
+            raise SystemExit(1)
+        if mode == stat.S_IFLNK:
+            raise SystemExit(1)
+        seen.add(info.filename)
+PYEOF
+        unzip -oq "$zip" -d "$tmp" || { rm -rf "$tmp"; return 1; }
+        name="$(basename "$zip" .zip)"; name="${name%%-[0-9]*}"; name="${name// /}"
+        # record every installed path so a removal on any machine can prune
+        local FAMLIST="$INSTDIR/$(archive_family_key "$zip").list"
+        : >"$FAMLIST"
+        rec() { echo "$1" >>"$FAMLIST"; }
+        rec_tree() { # <src-dir> <dest-dir> — record dest of every file
+            local f
+            while IFS= read -r -d '' f; do rec "$2/${f#"$1"/}"; done \
+                < <(find "$1" -type f -print0)
+        }
+        if [ -d "$tmp/$PROJ" ]; then
+            [ -d "$tmp/$PROJ/Binaries/Win64/Mods" ]  && cp -rf "$tmp/$PROJ/Binaries/Win64/Mods/."  "$UE4SS_DIR/Mods/" \
+                && rec_tree "$tmp/$PROJ/Binaries/Win64/Mods" "$UE4SS_DIR/Mods"
+            [ -d "$tmp/$PROJ/Binaries/Win64/ue4ss" ] && cp -rf "$tmp/$PROJ/Binaries/Win64/ue4ss/." "$UE4SS_DIR/" \
+                && rec_tree "$tmp/$PROJ/Binaries/Win64/ue4ss" "$UE4SS_DIR"
+            [ -d "$tmp/$PROJ/Content/Paks" ]         && cp -rf "$tmp/$PROJ/Content/Paks/."         "$GAME_DIR/$PROJ/Content/Paks/" \
+                && rec_tree "$tmp/$PROJ/Content/Paks" "$GAME_DIR/$PROJ/Content/Paks"
+        fi
+        [ -d "$tmp/LogicMods" ] && cp -rf "$tmp/LogicMods/." "$LOGICMODS/" && rec_tree "$tmp/LogicMods" "$LOGICMODS"
+        [ -d "$tmp/Paks" ]      && cp -rf "$tmp/Paks/."      "$PAKMODS/"   && rec_tree "$tmp/Paks" "$PAKMODS"
+        [ -d "$tmp/~mods" ]     && cp -rf "$tmp/~mods/."     "$PAKMODS/"   && rec_tree "$tmp/~mods" "$PAKMODS"
+        # Script-mod dirs are CLEAN-REPLACED (rm before copy) so files a
+        # mod update removed don't linger; paks overwrite by filename.
+        if [ -d "$tmp/PalSchema" ]; then
+            rm -rf "$UE4SS_DIR/Mods/PalSchema/mods/$name"
+            mkdir -p "$UE4SS_DIR/Mods/PalSchema/mods/$name"
+            cp -rf "$tmp/PalSchema/." "$UE4SS_DIR/Mods/PalSchema/mods/$name/"
+            rec "$UE4SS_DIR/Mods/PalSchema/mods/$name"
+        fi
+        if [ -d "$tmp/Scripts" ]; then
+            rm -rf "$UE4SS_DIR/Mods/$name"
+            mkdir -p "$UE4SS_DIR/Mods/$name"
+            cp -rf "$tmp/Scripts" "$UE4SS_DIR/Mods/$name/"
+            [ -d "$tmp/dlls" ] && cp -rf "$tmp/dlls" "$UE4SS_DIR/Mods/$name/"
+            touch "$UE4SS_DIR/Mods/$name/enabled.txt"
+            rec "$UE4SS_DIR/Mods/$name"
+        fi
+        # ue4ss Mods/ at zip root (Mods/<ModName>/Scripts/…)
+        local sub
+        if [ -d "$tmp/Mods" ]; then
+            for sub in "$tmp/Mods"/*/; do
+                [ -d "$sub" ] || continue
+                rm -rf "$UE4SS_DIR/Mods/$(basename "$sub")"
+                rec "$UE4SS_DIR/Mods/$(basename "$sub")"
+            done
+            cp -rf "$tmp/Mods/." "$UE4SS_DIR/Mods/"
+        fi
+        # folder-wrapped lua mod at zip root (<ModName>/Scripts/main.lua)
+        local wrap
+        for wrap in "$tmp"/*/; do
+            [ -f "$wrap/Scripts/main.lua" ] || continue
+            rm -rf "$UE4SS_DIR/Mods/$(basename "$wrap")"
+            cp -rf "$wrap" "$UE4SS_DIR/Mods/"
+            touch "$UE4SS_DIR/Mods/$(basename "$wrap")/enabled.txt"
+            rec "$UE4SS_DIR/Mods/$(basename "$wrap")"
+        done
+        rm -rf "$tmp"
+    }
+
+    # -- Downloads + shared archives (before workshop, so workshop wins collisions)
+    local dl zip sig listing family_manifest
+    for dl in "$HOME/Downloads" "$HOME/Downloads/ABDM/Compressed" "$CACHE/archives"; do
+        [ -d "$dl" ] || continue
+        for zip in "$dl"/*.zip; do
+            [ -f "$zip" ] || continue
+            sig="$zip:$(stat -c %Y "$zip")"
+            family_manifest="$INSTDIR/$(archive_family_key "$zip").list"
+            if archive_manifest_has_missing_path "$family_manifest"; then
+                say "$game: repair missing installed paths from $(basename "$zip")"
+            elif grep -qxF "$sig" "$PROCESSED"; then
+                continue
+            fi
+            if [ -s "$STATE/dl-skip.list" ] && basename "$zip" | grep -qif "$STATE/dl-skip.list"; then
+                say "$game: skip $(basename "$zip") (on dl-skip list)"
+                echo "$sig" >>"$PROCESSED"; continue
+            fi
+            listing="$(unzip -Z1 "$zip" 2>/dev/null)" || { say "$game: warn unreadable archive $(basename "$zip")"; continue; }
+            if is_mod_listing "$listing"; then
+                if install_archive "$zip"; then
+                    say "$game: dlzip $(basename "$zip") -> installed"
+                    if [ "$dl" != "$CACHE/archives" ]; then
+                        cp -pf "$zip" "$CACHE/archives/"
+                        echo "$CACHE/archives/$(basename "$zip"):$(stat -c %Y "$CACHE/archives/$(basename "$zip")")" >>"$PROCESSED"
+                    fi
+                else
+                    say "$game: error extracting $(basename "$zip")"; continue
+                fi
+            fi
+            echo "$sig" >>"$PROCESSED"
+        done
+    done
+    if [ -n "$CLOUD_OK" ]; then
+        timeout 120 "$RCLONE" copy --ignore-times "$CACHE/archives" "$REMOTE_ROOT/$game/archives" 2>/dev/null || {
+            say "$game: failed to publish archive cache"
+            handler_rc=1
+        }
+    fi
+
+    # -- Workshop mirror
+    local dir id info tu name sub installed p
+    for dir in "$WS_DIR"/*/; do
+        [ -d "$dir" ] || continue
+        id="$(basename "$dir")"
+        info="$dir/Info.json"
+        tu="$(grep -A4 "\"$id\"" "$ACF" 2>/dev/null | grep -m1 '"timeupdated"' | grep -oE '[0-9]+')"; tu="${tu:-0}"
+        if grep -qx "$id" "$STATE/blocked.list" 2>/dev/null; then
+            say "$game: skip $id (removed by user; unsubscribe in Steam too)"; continue
+        fi
+        if grep -qx "$id:$tu" "$SKIP_FILE" && ! grep -qx "$id" "$STATE/enabled.list" 2>/dev/null; then
+            say "$game: skip $id (skip-listed until author updates)"; continue
+        fi
+        if grep -qx "$id:$tu" "$SKIP_FILE" && grep -qx "$id" "$STATE/enabled.list" 2>/dev/null; then
+            say "$game: enable $id (explicit user override of compatibility skip)"
+        fi
+        [ -f "$info" ] || { say "$game: skip $id (no Info.json)"; continue; }
+        name="$(jq -r '.PackageName // .ModName // empty' "$info")"
+        [ -n "$name" ] || name="ws$id"
+
+        if [ -f "$dir/UE4SS.dll" ]; then
+            say "$game: core $id ($name) -> ue4ss loader"
+            for p in UE4SS.dll UE4SS-settings.ini MemberVariableLayout.ini; do
+                [ -f "$dir/$p" ] && cp -f "$dir/$p" "$UE4SS_DIR/"
+            done
+            if [ -d "$dir/Mods" ]; then
+                (cd "$dir/Mods" && find . -type f ! -name mods.txt ! -name load_order.txt -exec \
+                    install -D -m644 {} "$UE4SS_DIR/Mods/{}" \;)
+                [ -f "$UE4SS_DIR/Mods/mods.txt" ] || cp "$dir/Mods/mods.txt" "$UE4SS_DIR/Mods/" 2>/dev/null
+            fi
+            continue
+        fi
+
+        installed=""
+        for sub in Scripts dlls mods; do
+            [ -d "$dir/$sub" ] && { copy_tree "$dir/$sub" "$UE4SS_DIR/Mods/$name/$sub"; installed=1; }
+        done
+        if [ -n "$installed" ]; then
+            touch "$UE4SS_DIR/Mods/$name/enabled.txt"
+            echo "$UE4SS_DIR/Mods/$name/enabled.txt" >>"$NEW_MANIFEST"
+        fi
+        if [ -d "$dir/PalSchema" ]; then
+            copy_tree "$dir/PalSchema" "$UE4SS_DIR/Mods/PalSchema/mods/$name"; installed=1
+        fi
+        if [ -d "$dir/LogicMods" ]; then
+            while IFS= read -r -d '' p; do copy_file "$p" "$LOGICMODS"; installed=1; done \
+                < <(find "$dir/LogicMods" -type f \( -name '*.pak' -o -name '*.modconfig.json' \) -print0)
+        fi
+        if [ -d "$dir/Paks" ]; then
+            while IFS= read -r -d '' p; do copy_file "$p" "$PAKMODS"; installed=1; done \
+                < <(find "$dir/Paks" -name '*.pak' -print0)
+        fi
+        if [ -n "$installed" ]; then say "$game: sync $id ($name)"
+        else say "$game: warn $id ($name) has no recognizable mod files"; fi
+    done
+
+    # -- prune files we installed whose source is gone (unsubscribed/skip-listed)
+    local old
+    if [ -f "$MANIFEST" ]; then
+        while IFS= read -r old; do
+            case "$old" in
+                "$UE4SS_DIR"/*|"$LOGICMODS"/*|"$PAKMODS"/*)
+                    if [ -e "$old" ] && ! grep -qxF "$old" "$NEW_MANIFEST" \
+                       && ! archive_manifests_own_path "$INSTDIR" "$old"; then
+                        rm -f "$old" && say "$game: prune $old"
+                    fi ;;
+            esac
+        done <"$MANIFEST"
+        find "$UE4SS_DIR/Mods" -mindepth 1 -type d -empty -delete 2>/dev/null
+    fi
+    sort -u "$NEW_MANIFEST" >"$MANIFEST"
+    rm -f "$NEW_MANIFEST"
+
+    # -- report mods the GAME rejected last session (e.g. broken by a game
+    #    update): UE4SS logs "ModClass for 'X' is not valid". Report-only —
+    #    remove via the Sync Mods prompt or wait for an author update.
+    local broken
+    if [ -f "$UE4SS_DIR/UE4SS.log" ]; then
+        broken="$(grep -oE "ModClass for '[^']+' is not valid" "$UE4SS_DIR/UE4SS.log" 2>/dev/null \
+            | sed "s/ModClass for '//;s/' is not valid//" | sort -u | paste -sd', ' -)"
+        [ -n "$broken" ] && say "$game: WARNING — rejected by the game last session: $broken (broken mod? remove it or wait for an update)"
+    fi
+    return "$handler_rc"
+}
+
+# --------------------------------------------------------- handler: folder_mirror
+# Conf vars: GAME_DIR, MIRROR_DIRS (space-separated, relative to GAME_DIR),
+#            AUTHORITY (machine whose copy wins, incl. deletions)
+handler_folder_mirror() {
+    local game="$1" d src
+    LAUNCH_ENV=""
+    [ -n "$CLOUD_OK" ] || { say "$game: mirror skipped (offline)"; return; }
+    for d in $MIRROR_DIRS; do
+        src="$GAME_DIR/$d"
+        if [ "$MS_MACHINE" = "$AUTHORITY" ]; then
+            # authority pushes its exact state (deletions included)
+            [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ] || { say "$game: warn $d missing/empty locally, not pushing"; continue; }
+            timeout 300 "$RCLONE" sync --ignore-times "$src" "$REMOTE_ROOT/$game/$d" 2>/dev/null \
+                && say "$game: pushed $d (authority)"
+        else
+            timeout 15 "$RCLONE" lsf "$REMOTE_ROOT/$game/$d" >/dev/null 2>&1 || { say "$game: $d not on remote yet"; continue; }
+            mkdir -p "$src"
+            timeout 300 "$RCLONE" sync --ignore-times "$REMOTE_ROOT/$game/$d" "$src" 2>/dev/null \
+                && say "$game: pulled $d from authority"
+        fi
+    done
+}
+
+# ---------------------------------------- subcommands: list / remove / enable
+# Used by the Sync Mods interactive removal prompt; also fine by hand.
+#   modsync list <game>                      → type|token|display per mod
+#   modsync remove <game> archive:<file.zip> → dl-skip family + delete zip
+#   modsync remove <game> workshop:<id>      → permanent blocked.list entry
+#   modsync enable <game> workshop:<id>      → override exact-version skip.list
+# Installed files are pruned by the next normal sync run.
+ms_paths() { # <game> — resolve conf paths without running a sync
+    local conf="$GAMES_DIR/$1.conf"
+    [ -f "$conf" ] || { say "no config for game '$1' ($conf)"; exit 1; }
+    HANDLER="" APPID="" PROJ="" GAME_DIR=""
+    load_game_conf "$conf" || exit 1
+    load_game_conf "$LOCAL_DIR/$1.conf" || exit 1
+    STATE="$STATE_ROOT/$1"; CACHE="$CACHE_ROOT/$1"
+    local LIBROOT="${GAME_DIR%/common/*}"
+    WS_DIR="$LIBROOT/workshop/content/${APPID:-0}"
+    [ -d "$WS_DIR" ] || WS_DIR="$HOME/.local/share/Steam/steamapps/workshop/content/${APPID:-0}"
+    [ -d "$WS_DIR" ] || WS_DIR="$CACHE/workshop"
+    mkdir -p "$STATE"
+    touch "$STATE/dl-skip.list" "$STATE/blocked.list" "$STATE/enabled.list"
+}
+
+cmd_list() { # <game>
+    ms_paths "$1"
+    local zip dir id name
+    for zip in "$CACHE/archives"/*.zip; do
+        [ -f "$zip" ] || continue
+        echo "archive|$(basename "$zip")|$(basename "$zip" .zip) (Nexus/downloaded)"
+    done
+    for dir in "$WS_DIR"/*/; do
+        [ -d "$dir" ] || continue
+        id="$(basename "$dir")"
+        [ -f "$dir/UE4SS.dll" ] && continue        # core loader: never removable
+        grep -qx "$id" "$STATE/blocked.list" && continue
+        name="$(jq -r '.PackageName // .ModName // empty' "$dir/Info.json" 2>/dev/null)"
+        echo "workshop|$id|${name:-ws$id} (Steam Workshop)"
+    done
+}
+
+cmd_remove() { # <game> <archive:file.zip | workshop:id>
+    ms_paths "$1"
+    local kind="${2%%:*}" token="${2#*:}" fam manifest
+    case "$kind" in
+        archive)
+            # Family (basename up to first -<digit>, spaces kept) so any
+            # version of the same upload stays blocked; keep a safety copy.
+            fam="${token%.zip}"; fam="${fam%%-[0-9]*}"
+            mkdir -p "$CACHE_ROOT/removed"
+            [ -f "$CACHE/archives/$token" ] && cp -pf "$CACHE/archives/$token" "$CACHE_ROOT/removed/"
+            echo "$fam" >>"$STATE/dl-skip.list"
+            merge_list "$1" dl-skip.list
+            manifest="$STATE/installed/$(archive_family_key "$token").list"
+            prune_recorded_archive_paths "$1" "$GAME_DIR" "$PROJ" "$manifest"
+            rm -f "$CACHE/archives/$token"
+            [ -n "$CLOUD_OK" ] && timeout 30 "$RCLONE" deletefile "$REMOTE_ROOT/$1/archives/$token" 2>/dev/null
+            say "$1: removed archive $token (family '$fam' blocked on all machines; local files pruned, peers prune on next sync)"
+            ;;
+        workshop)
+            echo "$token" >>"$STATE/blocked.list"
+            merge_list "$1" blocked.list
+            say "$1: workshop item $token blocked on all machines (files prune on next sync). Unsubscribe it in Steam too."
+            ;;
+        *)
+            say "usage: modsync remove <game> archive:<file.zip>|workshop:<id>"; exit 1 ;;
+    esac
+}
+
+cmd_enable() { # <game> <workshop:id>
+    ms_paths "$1"
+    local kind="${2%%:*}" token="${2#*:}"
+    [ "$kind" = workshop ] && [[ "$token" =~ ^[0-9]+$ ]] || {
+        say "usage: modsync enable <game> workshop:<id>"; exit 1; }
+    if grep -qx "$token" "$STATE/blocked.list" 2>/dev/null; then
+        say "$1: cannot enable workshop item $token because it is user-blocked; resubscribe/reconcile the removal first"
+        exit 1
+    fi
+    echo "$token" >>"$STATE/enabled.list"
+    sort -u "$STATE/enabled.list" -o "$STATE/enabled.list"
+    merge_list "$1" enabled.list
+    say "$1: workshop item $token explicitly enabled on all machines (compatibility skip overridden)"
+}
+
+case "${1:-}" in
+    list)
+        cmd_list "${2:-palworld}"; exit 0 ;;
+    remove)
+        [ -n "${2:-}" ] && [ -n "${3:-}" ] || { echo "usage: modsync remove <game> archive:<file.zip>|workshop:<id>" >&2; exit 1; }
+        acquire_suite_lock || exit 1
+        cloud_init "$@" || exit 1
+        cmd_remove "$2" "$3"; exit 0 ;;
+    enable)
+        [ -n "${2:-}" ] && [ -n "${3:-}" ] || { echo "usage: modsync enable <game> workshop:<id>" >&2; exit 1; }
+        acquire_suite_lock || exit 1
+        cloud_init "$@" || exit 1
+        cmd_enable "$2" "$3"; exit 0 ;;
+esac
+
+# --------------------------------------------------------------------- driver
+run_game() {
+    local game="$1" conf="$GAMES_DIR/$1.conf"
+    [ -f "$conf" ] || { say "no config for game '$game' ($conf)"; return 1; }
+    local HANDLER="" APPID="" PROJ="" GAME_DIR="" MIRROR_DIRS="" AUTHORITY=""
+    load_game_conf "$conf" || return 1
+    load_game_conf "$LOCAL_DIR/$game.conf" || return 1
+    [ -d "${GAME_DIR:-/nonexistent}" ] || { say "$game: GAME_DIR not found ($GAME_DIR) — set it in $LOCAL_DIR/$game.conf"; return 1; }
+    [ "$HANDLER" = ue4ss_workshop ] && LAUNCH_ENV="WINEDLLOVERRIDES=dwmapi=n,b"
+    if [ -n "${SKIP_SYNC:-}" ]; then
+        say "$game: mod refresh skipped because another operation owns the lock"
+        return 0
+    fi
+    if [ -z "${MS_LAUNCH_MODE:-}" ] && [ -n "${APPID:-}" ] && game_is_running "$APPID"; then
+        say "$game: game appears to be running — close it before syncing mods"
+        return 1
+    fi
+    case "$HANDLER" in
+        ue4ss_workshop) handler_ue4ss_workshop "$game" ;;
+        folder_mirror)  handler_folder_mirror "$game" ;;
+        *) say "$game: unknown handler '$HANDLER'"; return 1 ;;
+    esac
+}
+
+say "== modsync v$MS_VERSION ($MS_MACHINE) $(date '+%F %T') =="
+MS_LAUNCH_MODE=""
+[ $# -gt 1 ] && MS_LAUNCH_MODE=1
+acquire_suite_lock || exit 1
+OVERALL_RC=0
+if [ -z "${SKIP_SYNC:-}" ]; then
+    cloud_init "$@" || OVERALL_RC=1
+    process_inbox || OVERALL_RC=1
+fi
+
+LAUNCH_ENV=""
+TARGET="${1:-}"
+if [ -n "$TARGET" ] && [ -f "$GAMES_DIR/$TARGET.conf" ]; then
+    shift
+    run_game "$TARGET" || OVERALL_RC=1
+else
+    # no game named (or first arg is a command): sync everything
+    for c in "$GAMES_DIR"/*.conf; do
+        [ -f "$c" ] || continue
+        run_game "$(basename "$c" .conf)" || OVERALL_RC=1
+    done
+fi
+say "== modsync done =="
+
+# launch-wrapper mode: remaining args are the game command
+if [ $# -gt 0 ]; then
+    [ -n "$LAUNCH_ENV" ] && export "${LAUNCH_ENV?}"
+    [ "$OVERALL_RC" -ne 0 ] && say "mod refresh had errors; launching the game with the previous installed set"
+    exec "$@"
+fi
+exit "$OVERALL_RC"

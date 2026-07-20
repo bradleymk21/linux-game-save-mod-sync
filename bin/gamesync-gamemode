@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# GameSync Game Mode wrapper — runs a gamesync command and shows the result
+# in a dialog window, so it works as a Steam (non-Steam app) shortcut in
+# Game Mode where there is no terminal. The Steam shortcuts "Save Push" and
+# "Save Pull" point at gs-push/gs-pull, which exec this with push/pull.
+set -u
+# Steam launches shortcuts with a minimal environment (no bash profile), so
+# rebuild PATH to cover rclone/tool locations on both machines.
+export PATH="$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:/var/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+# Steam injects its overlay into every child process, spamming harmless
+# "ld.so ... ELFCLASS32: ignored" errors into our log — drop it.
+unset LD_PRELOAD
+# Tell gamesync to skip terminal progress redraws (unreadable in a dialog).
+export GAMESYNC_GAMEMODE=1
+
+CMD="${1:-push}"
+shift 2>/dev/null || true
+LOGDIR="$HOME/.local/share/gamesync/logs"
+mkdir -p "$LOGDIR"
+LOG="$LOGDIR/gamemode-$CMD-last.log"
+
+"$HOME/.local/bin/gamesync" "$CMD" "$@" >"$LOG" 2>&1
+RC=$?
+
+if [ $RC -eq 0 ]; then
+    TITLE="GameSync $CMD — SUCCESS"
+elif [ $RC -eq 2 ]; then
+    TITLE="GameSync $CMD — ACTION REQUIRED"
+else
+    TITLE="GameSync $CMD — FAILED (details below)"
+fi
+
+{
+    echo ""
+    echo "--- wrapper: rc=$RC DISPLAY=${DISPLAY:-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset}"
+} >>"$LOG"
+
+DRC=127
+if command -v zenity >/dev/null 2>&1; then
+    # NB: SteamOS zenity does not support --font; keep options minimal.
+    zenity --text-info --title="$TITLE" --filename="$LOG" \
+        --width=1000 --height=620 2>>"$LOG"
+    DRC=$?
+fi
+# 0 = OK pressed, 1 = window closed/cancel — both mean the dialog showed.
+if [ $DRC -gt 1 ] && command -v kdialog >/dev/null 2>&1; then
+    echo "--- wrapper: zenity rc=$DRC, falling back to kdialog" >>"$LOG"
+    kdialog --title "$TITLE" --textbox "$LOG" 1000 620 2>>"$LOG"
+fi
+exit $RC

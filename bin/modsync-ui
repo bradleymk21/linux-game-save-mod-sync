@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Mod Sync chooser for Desktop and Steam Game Mode.
+set -u
+export PATH="$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:/var/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+unset LD_PRELOAD
+
+ACTION="${1:-}"
+LOG_DIR="$HOME/.local/share/gamesync/logs"
+LOG_FILE="$LOG_DIR/modsync-ui-last.log"
+mkdir -p "$LOG_DIR"
+: > "$LOG_FILE"
+
+log_ui() {
+    printf '[%s] %s\n' "$(date --iso-8601=seconds 2>/dev/null || date)" "$*" >> "$LOG_FILE"
+}
+
+log_ui "start action=${ACTION:-chooser} display=${DISPLAY:-unset} wayland_display=${WAYLAND_DISPLAY:-unset} session=${XDG_SESSION_TYPE:-unset} desktop=${XDG_CURRENT_DESKTOP:-unset}"
+
+if [[ -z "$ACTION" ]]; then
+    if command -v zenity >/dev/null 2>&1; then
+        ACTION=$(zenity --list --title="Mod Sync" \
+            --text="Choose what to do with configured game mods" \
+            --column="Action" --column="Description" \
+            push "Upload this device's mods to MEGA" \
+            pull "Download the other device's mods (safe conflicts only)" \
+            force-pull "REPLACE local mods with the other device's copy" \
+            dry-run "Preview a pull without changing files" \
+            status "Compare local and remote mod fingerprints" \
+            list "Show configured mod folders" \
+            --width=720 --height=420 2>/dev/null)
+        DIALOG_RC=$?
+        log_ui "chooser zenity_rc=$DIALOG_RC selection=${ACTION:-none}"
+        if [[ $DIALOG_RC -eq 1 ]]; then
+            log_ui "chooser cancelled via zenity"
+            exit 0
+        elif [[ $DIALOG_RC -gt 1 ]]; then
+            ACTION=""
+        fi
+    fi
+
+    if [[ -z "$ACTION" ]] && command -v kdialog >/dev/null 2>&1; then
+        ACTION=$(kdialog --title "Mod Sync" --menu \
+            "Choose what to do with configured game mods" \
+            push "Upload this device's mods to MEGA" \
+            pull "Download the other device's mods" \
+            force-pull "REPLACE local mods with the other device's copy" \
+            dry-run "Preview a pull without changing files" \
+            status "Compare local and remote fingerprints" \
+            list "Show configured mod folders" 2>/dev/null)
+        DIALOG_RC=$?
+        log_ui "chooser kdialog_rc=$DIALOG_RC selection=${ACTION:-none}"
+        if [[ $DIALOG_RC -eq 1 ]]; then
+            log_ui "chooser cancelled via kdialog"
+            exit 0
+        elif [[ $DIALOG_RC -ne 0 ]]; then
+            ACTION=""
+        fi
+    fi
+
+    if [[ -z "$ACTION" ]]; then
+        log_ui "chooser failed: no dialog backend displayed successfully"
+        echo "usage: modsync-ui {push|pull|dry-run|status|list}" >&2
+        exit 1
+    fi
+fi
+
+log_ui "dispatch action=$ACTION"
+
+case "$ACTION" in
+    push)
+        exec "$HOME/.local/bin/gamesync-gamemode" mods push
+        ;;
+    pull)
+        exec "$HOME/.local/bin/gamesync-gamemode" mods pull
+        ;;
+    force-pull)
+        CONFIRMED=0
+        if command -v zenity >/dev/null 2>&1; then
+            zenity --question --title="Force Mod Pull" \
+                --text="Replace this device's configured mod folders with the other device's copies?\n\nA local safety archive will be created first." \
+                --width=520 2>/dev/null
+            DIALOG_RC=$?
+            log_ui "force-confirm zenity_rc=$DIALOG_RC"
+            if [[ $DIALOG_RC -eq 0 ]]; then
+                CONFIRMED=1
+            elif [[ $DIALOG_RC -eq 1 ]]; then
+                log_ui "force-confirm cancelled via zenity"
+                exit 0
+            fi
+        fi
+
+        if [[ $CONFIRMED -eq 0 ]] && command -v kdialog >/dev/null 2>&1; then
+            kdialog --title "Force Mod Pull" --warningyesno \
+                "Replace this device's configured mod folders with the other device's copies? A local safety archive will be created first." 2>/dev/null
+            DIALOG_RC=$?
+            log_ui "force-confirm kdialog_rc=$DIALOG_RC"
+            if [[ $DIALOG_RC -eq 0 ]]; then
+                CONFIRMED=1
+            elif [[ $DIALOG_RC -eq 1 ]]; then
+                log_ui "force-confirm cancelled via kdialog"
+                exit 0
+            fi
+        fi
+
+        if [[ $CONFIRMED -eq 0 ]]; then
+            log_ui "force-confirm failed: no dialog backend displayed successfully"
+            echo "Force pull requires a confirmation dialog (zenity or kdialog)." >&2
+            exit 1
+        fi
+        log_ui "force-confirm accepted"
+        exec "$HOME/.local/bin/gamesync-gamemode" mods pull --force
+        ;;
+    dry-run)
+        exec "$HOME/.local/bin/gamesync-gamemode" mods pull --dry-run
+        ;;
+    status)
+        exec "$HOME/.local/bin/gamesync-gamemode" mods status
+        ;;
+    list)
+        exec "$HOME/.local/bin/gamesync-gamemode" mods list
+        ;;
+    *)
+        log_ui "unknown action=$ACTION"
+        echo "modsync-ui: unknown action '$ACTION'" >&2
+        exit 1
+        ;;
+esac
