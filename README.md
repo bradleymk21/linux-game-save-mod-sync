@@ -69,25 +69,207 @@ its next run.
 
 ## Requirements
 
-- Linux (built for Bazzite and SteamOS/Deck) — the sync side needs the games.
-- Python 3.10+ (`X | None` annotations), bash 4+.
-- [rclone](https://rclone.org/) with a configured MEGA remote.
-- [Ludusavi](https://github.com/mtkennerly/ludusavi) (flatpak), used for local
-  backup/restore only — `--no-cloud-sync` everywhere.
-- `zenity` or `kdialog` for the Game Mode dialogs.
+| | |
+|---|---|
+| **OS** | Linux. Built for Bazzite (desktop) and SteamOS (Steam Deck). |
+| **Python** | 3.10 or newer — the code uses `X \| None` annotations. |
+| **bash** | 4+ for `modsync` and the wrappers. |
+| **[rclone](https://rclone.org/)** | Configured with a MEGA remote. |
+| **[Ludusavi](https://github.com/mtkennerly/ludusavi)** | Installed **as a flatpak** (`com.github.mtkennerly.ludusavi`). The tools invoke it via `flatpak run` and read its config from `~/.var/app/`, so a native build will not be found. |
+| **flatpak** | Required — it is how Ludusavi is called. |
+| **zenity** or **kdialog** | Only for the desktop / Game Mode dialogs. In Game Mode zenity often cannot open a window, so having kdialog too is worthwhile. |
+| **MEGA account** | Free tier is fine. Shared by both machines. |
+
+A Mac or Windows box can act as a third station for *uploading mods and
+inspecting state* — see [docs/mac.md](docs/mac.md) — but save sync runs only on
+the Linux gaming machines, since it needs Ludusavi and the games themselves.
 
 ## Install
 
-The tools expect to live in `~/.local/bin`:
+Do this on **each** gaming machine. Steps 1–6 are required; 7–9 are optional
+conveniences.
+
+### 1. Install the dependencies
 
 ```sh
-install -m755 bin/* ~/.local/bin/
+flatpak install -y flathub com.github.mtkennerly.ludusavi
+# rclone: use your distro's package, or the official installer:
+curl https://rclone.org/install.sh | sudo bash
+```
+
+On Bazzite/SteamOS the base image is immutable, so `brew install rclone` or the
+rclone installer into `~/.local/bin` are both fine — `gamesync` looks for
+rclone in `PATH`, `~/.local/bin`, the linuxbrew prefixes and `/usr/bin`.
+
+Make sure `~/.local/bin` is on your `PATH`:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
+```
+
+### 2. Configure the MEGA remote
+
+The remote **must be named `mega`** unless you override `GAMESYNC_REMOTE`
+(see the environment table below):
+
+```sh
+rclone config create mega mega user "YOUR-MEGA-EMAIL" pass "YOUR-MEGA-PASSWORD"
+rclone mkdir mega:gamesync
+rclone lsf mega:                 # should list gamesync/
+```
+
+`rclone config create` obscures the password as it stores it. The credential
+lives only in `~/.config/rclone/rclone.conf` — never in this repo or on the
+remote.
+
+### 3. Configure Ludusavi
+
+Launch Ludusavi once so it writes its config, then close it and confirm two
+things in `~/.var/app/com.github.mtkennerly.ludusavi/config/ludusavi/config.yaml`:
+
+- `synchronize: false` — **Ludusavi Cloud must stay off.** GameSync passes
+  `--no-cloud-sync` everywhere and rclone owns all network transfer. Two cloud
+  layers fighting over the same saves is exactly the corruption this avoids.
+- a `redirects:` key exists (an empty list is fine). `pull` needs it in order to
+  write a temporary restore redirect that translates the peer's Proton prefix
+  and home directory into this machine's paths.
+
+`gamesync doctor` checks both.
+
+### 4. Install the tools
+
+```sh
+git clone https://github.com/bradleymk21/linux-game-save-mod-sync.git
+cd linux-game-save-mod-sync
+mkdir -p ~/.local/bin && install -m755 bin/* ~/.local/bin/
+```
+
+All seven files must land together — `gamesync` treats them as one versioned
+bundle and will refuse to publish a release if any is missing.
+
+### 5. Tell GameSync which machine this is
+
+**This is the step people trip on.** GameSync identifies each machine from the
+*home directory name*: `deck` → `steamdeck`, `bazzite` → `bazzite`. On a stock
+Steam Deck and a stock Bazzite install this just works. On any other username
+every command exits immediately with `unknown machine`.
+
+If your username is something else, export the identity — one machine must be
+`steamdeck` and the other `bazzite`, since each syncs against the other as its
+peer:
+
+```sh
+echo 'export GAMESYNC_MACHINE=steamdeck' >> ~/.bashrc && . ~/.bashrc
+```
+
+> **Caveat:** Steam launches Game Mode shortcuts with a minimal environment and
+> does not read your shell profile, so an exported `GAMESYNC_MACHINE` will not
+> reach the Save Push / Save Pull buttons. If you need those on a non-standard
+> username, edit the `MACHINES` map near the top of `bin/gamesync` and publish
+> it with `gamesync release` — a plain local edit gets overwritten the next time
+> the machine self-updates from the remote.
+
+### 6. Verify
+
+```sh
 gamesync doctor
 ```
 
-`doctor` checks the remote, Ludusavi, the game list and per-machine state, and
-pulls any newer release. See [docs/gamesync.md](docs/gamesync.md) for the remote
-layout the tools expect and for the publishing workflow.
+It checks machine identity, flatpak, rclone, the modsync install, the two
+Ludusavi config settings, remote reachability and MEGA free space — then prints
+`✓ GameSync is ready` and exits 0, or lists what failed and exits 1. Fix
+anything marked `✗` before syncing. `doctor` also pulls a newer release if the
+remote has one.
+
+### 7. Curate the game list
+
+The list is shared between machines through the remote, so you only add a game
+once. Names must match Ludusavi's names exactly:
+
+```sh
+gamesync games add "Slay the Spire 2"
+gamesync games                       # show the current list
+```
+
+Only listed games are ever touched — there is no auto-discovery. Games whose
+saves Steam Cloud already owns should be left out.
+
+### 8. Register mod folders (optional)
+
+Mod roots are **device-local**, because install paths differ between machines:
+
+```sh
+gamesync mods add "Slay the Spire 2" ~/path/to/mods
+gamesync mods list
+```
+
+Slay the Spire 2 is auto-detected from its mod-manager config or the common
+install locations, so you often need not add it by hand.
+
+### 9. Buttons and Steam shortcuts (optional)
+
+```sh
+gamesync mods install-button     # "Mod Sync" entry in the app menu
+```
+
+The one-click **Sync Mods** desktop entry is installed automatically when the
+bundle updates. For Game Mode, add `~/.local/bin/gs-push` and
+`~/.local/bin/gs-pull` as non-Steam games and name them **Save Push** and
+**Save Pull**; each runs the matching command and reports into a dialog.
+
+### Then the second machine
+
+Repeat steps 1–6 on the other machine, pointing it at the same MEGA account and
+giving it the *other* identity. The game list downloads itself, so step 7 is not
+repeated.
+
+First sync of a game that already has saves on both sides is genuinely
+ambiguous — there is no shared history yet — so GameSync stops and asks rather
+than guessing. Seed it by pushing from whichever machine holds the save you want
+to keep:
+
+```sh
+gamesync push          # on the machine with the good save
+gamesync pull          # on the other
+```
+
+After that, the daily loop is `push` when you stop playing, `pull` before you
+start on the other machine.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GAMESYNC_MACHINE` | from home dir name | Force identity: `steamdeck` or `bazzite`. |
+| `GAMESYNC_REMOTE` | `mega:gamesync` | Use a different rclone remote or path. |
+| `GAMESYNC_MODS_CONFIG` | `~/.local/share/gamesync/mods.json` | Alternate mod-root config. |
+| `GAMESYNC_GAMEMODE` | unset | Set by the wrapper to suppress terminal redraws. |
+| `SYNC_MODS_UI` | auto | Force `zenity`, `kdialog` or `terminal` (testing). |
+
+### Where things live
+
+| Path | |
+|---|---|
+| `~/.local/bin/` | the seven bundle files |
+| `~/.local/share/gamesync/logs/` | one log per run |
+| `~/.local/share/gamesync/safety/` | tar.gz safety copies taken before any overwrite |
+| `~/.local/share/gamesync/games.list` | local cache of the shared game list |
+| `~/.local/share/gamesync/mods.json` | device-local mod roots |
+| `~/.config/modsync/` | modsync configs and last-run log |
+
+### Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `unknown machine (home user '…')` | Step 5 — identity not resolvable. |
+| `Remote reachable ✗` | Remote not named `mega`, or wrong credentials. |
+| `Ludusavi config ✗` | Ludusavi not run once yet, or installed natively rather than as a flatpak. |
+| Exit code 2, **ACTION REQUIRED** | Not an error — a conflict or an unseeded first sync. Resolve deliberately; `--force` takes the peer. |
+| `another gamesync instance is already running` | The lock is held; two Game Mode presses cannot race. |
+| Sync commands do nothing new | A machine is behind; any command self-updates first. Run `gamesync update` to force it. |
+
+See [docs/gamesync.md](docs/gamesync.md) for the remote layout, the full command
+set and the release/publishing workflow.
 
 ## Tests
 
